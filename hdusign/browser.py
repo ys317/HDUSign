@@ -18,6 +18,7 @@ import yaml
 from playwright.sync_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError, sync_playwright
 
 from hdusign import captcha_boost
+from hdusign import captcha_local
 from hdusign.attendance import SignResult, classify_response, diagnostic_sign_code, write_json
 from hdusign.location import DEFAULT_LAT, DEFAULT_LNG
 from hdusign.processes import hidden_subprocess_options
@@ -524,6 +525,7 @@ def _click_verification(page, check_cancelled) -> bool:
                                 box["y"] + box["height"] / 2)
                     except PlaywrightError:
                         pass
+                    print("[i] 检测到点击式认证控件，正在点击「开始验证」", flush=True)
                     try:
                         with captcha_boost.automatic_input(page):
                             target.click(timeout=1000)
@@ -586,20 +588,31 @@ def _wait_for_sign_result(page, code, stage, check_cancelled, *, timeout_s=120) 
             responses.append(response)
 
     verification = False
+    handed_over = False
     successful = False
 
-    def require_verification():
+    def notify_verification():
+        """Alert the user once, without giving up the automatic attempt yet."""
         nonlocal verification
-        captcha_boost.manual_takeover_for(page)
         if verification:
             return
         verification = True
         stage("verification_required", time.time())
-        print("[i] 签到等待验证：请查看浏览器并完成验证码，完成后自动核对签到结果。", flush=True)
+        print("[i] 签到等待验证：请查看浏览器；本地会先尝试自动处理，需要人工时会再提示。", flush=True)
         try:
             page.bring_to_front()
         except PlaywrightError:
             pass
+
+    def require_verification():
+        """Hand the challenge to the user; no further automatic attempt."""
+        nonlocal handed_over
+        captcha_boost.manual_takeover_for(page)
+        notify_verification()
+        if handed_over:
+            return
+        handed_over = True
+        print("[i] 自动处理验证未通过，请在浏览器中完成验证码，完成后自动核对签到结果。", flush=True)
 
     # Capture requests as well as responses so a late response to an earlier
     # submission of the same code cannot satisfy this one.
@@ -607,13 +620,35 @@ def _wait_for_sign_result(page, code, stage, check_cancelled, *, timeout_s=120) 
     page.on("response", on_response)
     try:
         check_cancelled()
-        click_visible(page, KEYPAD, "签到", timeout_ms=6000, human_path=True)
+        try:
+            click_visible(page, KEYPAD, "签到", timeout_ms=6000, human_path=True)
+        except PlaywrightTimeoutError as exc:
+            # 弹层可能在点击过程中弹出并遮住按钮，导致点击等待超时。
+            # 此时不要直接放弃：先处理验证控件，再继续等待签到结果。
+            print(f"[warn] 点击「签到」未完成（{str(exc).splitlines()[0][:120]}）", flush=True)
+            if not _captcha_visible(page):
+                return SignResult("unknown", code,
+                                  "「签到」按钮无法点击（可能未到签到时间或页面已变化），请到平台核对")
+            notify_verification()
+            handled = False
+            for _ in range(6):
+                check_cancelled()
+                if _click_verification(page, check_cancelled):
+                    handled = True
+                    stage("verification_clicked", time.time())
+                    print("[i] 已点击验证控件，等待平台确认", flush=True)
+                    break
+                page.wait_for_timeout(500)
+            if not handled:
+                print("[warn] 验证界面存在但找不到可点击控件（滑块/图片类），交还人工", flush=True)
+                require_verification()
         stage("submit", time.time())
         started = time.monotonic()
         deadline = started + timeout_s
         pending_result = None
         settle_at = started
         verification_clicked_at = None
+        local_attempted = False
         while time.monotonic() < deadline:
             check_cancelled()
             if verification_clicked_at is None and _click_verification(page, check_cancelled):
@@ -624,7 +659,22 @@ def _wait_for_sign_result(page, code, stage, check_cancelled, *, timeout_s=120) 
                             and time.monotonic() - verification_clicked_at < 3)
             visible = _captcha_visible(page)
             if visible and not click_pending:
-                require_verification()
+                # 先立刻通知用户（验证界面已出现），再尝试本地自动解题；
+                # 否则解题耗时会推迟提示，用户以为程序没反应。
+                notify_verification()
+                if not local_attempted:
+                    local_attempted = True
+                    try:
+                        solved = captcha_local.try_solve(page)
+                    except Exception:  # noqa: BLE001 - 解题异常一律回退人工
+                        solved = False
+                    if solved:
+                        stage("verification_solved", time.time())
+                        print("[i] 已自动尝试完成验证码，等待平台确认。", flush=True)
+                        page.wait_for_timeout(1200)
+                        continue
+                if _captcha_visible(page):
+                    require_verification()
             while responses:
                 response = responses.popleft()
                 try:
@@ -808,23 +858,118 @@ def sign(argv=None) -> int:
     return result.exit_code
 
 
+# A class lasts up to two hours while the prepared page is opened at its
+# start, so the login can expire long before the next (short-lived) code
+# arrives.  Supervise the page while it waits instead of turning that into a
+# guaranteed failure for the code and every code after it.
+HEALTH_INTERVAL_SECONDS = 5.0
+HEALTH_FAILURES_BEFORE_RECOVERY = 2
+RECOVERY_COOLDOWN_SECONDS = 20.0
+RECOVERY_FAILURES_BEFORE_EXIT = 3
+# The Aliyun verification session lives with the page; a page opened an hour
+# before the (short-lived) code can make the platform reject the submission.
+# Refresh the prepared page while idle so the challenge session is recent.
+PAGE_MAX_AGE_SECONDS = 900.0
+# Only a code the platform explicitly rejected can be sent again: a code whose
+# result is unknown or timed out may already have signed the student in.
+REJECTED_RETRY_WINDOW_SECONDS = 45.0
+# Keep the retry inside the dispatcher's own request timeout (180s default):
+# recovery plus the repeated attempt must finish well before the parent kills
+# this process, otherwise a request that was never submitted would be reported
+# as unknown.
+RECOVERY_TIMEOUT_SECONDS = 45
+RETRY_DEADLINE_SECONDS = 100.0
+# Initial attempt + up to two repeats while the platform keeps answering "not
+# logged in / 401 / 403"; each repeat re-logs in and reloads the page first.
+REJECTED_MAX_ATTEMPTS = 3
+# Only an explicit authentication rejection proves the platform did not record
+# a sign-in, so only that message shape may be submitted a second time.
+SESSION_REJECTED_MESSAGE = re.compile(
+    r"未登录|请重新登录|登录(?:已|状态)?(?:失效|过期)|"
+    r"HTTP 40[13]|业务状态 40[13]")
+
+
+def _page_usable(page) -> bool:
+    """True only when the prepared page is proven able to submit a code."""
+    try:
+        return prepared_page_ready(page)
+    except Exception:  # noqa: BLE001 - any failure means "not proven usable"
+        return False
+
+
+def _recover_sign_page(page, secrets: dict, timeout_s: float = RECOVERY_TIMEOUT_SECONDS) -> bool:
+    """Rebuild login state and an empty keypad on the same browser.
+
+    The login wait is bounded so one request can never consume the whole
+    dispatcher budget and be reported as "unknown" after being killed.
+    """
+    try:
+        ensure_logged_in(page, secrets, timeout_s=timeout_s)
+        open_sign_in(page)
+    except (SignPreparationError, PlaywrightError, OSError) as exc:
+        print(f"[warn] 签到页恢复失败：{exc}", flush=True)
+        return False
+    except Exception as exc:  # noqa: BLE001 - recovery must never kill the worker
+        print(f"[warn] 签到页恢复异常：{type(exc).__name__}", flush=True)
+        return False
+    return _page_usable(page)
+
+
 def serve_prepared(ctx, page, secrets: dict, directory: Path) -> None:
-    """Read-only preparation, followed only by explicitly confirmed requests."""
+    """Warm the sign-in page, then handle only explicitly confirmed codes."""
     ensure_logged_in(page, secrets)
     open_sign_in(page)
     ready_at = time.time()
     write_json(directory / "ready.json", {"status": "ready", "page_ready_at": ready_at})
     last_request = 0
     next_wander = time.monotonic() + random.uniform(25, 45)
-    while not (directory / "stop.json").exists():
+    next_health = time.monotonic() + HEALTH_INTERVAL_SECONDS
+    unhealthy = 0
+    recovery_failures = 0
+    recovery_blocked_until = 0.0
+
+    def stopped() -> bool:
+        return (directory / "stop.json").exists()
+
+    while not stopped():
         request_path = directory / f"request-{last_request + 1}.json"
         if not request_path.exists():
+            now = time.monotonic()
             # Keep the silent risk scoring fed during long idle waits: a few
             # slow pointer moves every so often make the session look attended.
             if (captcha_boost.enabled_for(page) and not captcha_boost.manual_for(page)
-                    and time.monotonic() >= next_wander):
+                    and now >= next_wander):
                 _idle_wander(page)
-                next_wander = time.monotonic() + random.uniform(25, 45)
+                next_wander = now + random.uniform(25, 45)
+            # Watch the waiting page.  Two consecutive bad checks behind a
+            # cooldown keep a transient evaluate error from causing a reload
+            # loop against the school.
+            if (time.time() - ready_at >= PAGE_MAX_AGE_SECONDS
+                    and now >= recovery_blocked_until):
+                print("[i] 签到页已打开较久，后台刷新以更新验证会话", flush=True)
+                if _recover_sign_page(page, secrets):
+                    ready_at = time.time()
+                    next_health = now + HEALTH_INTERVAL_SECONDS
+                else:
+                    recovery_blocked_until = now + RECOVERY_COOLDOWN_SECONDS
+            if now >= next_health:
+                next_health = now + HEALTH_INTERVAL_SECONDS
+                if _page_usable(page):
+                    unhealthy = 0
+                    recovery_failures = 0
+                else:
+                    unhealthy += 1
+                    if (unhealthy >= HEALTH_FAILURES_BEFORE_RECOVERY
+                            and now >= recovery_blocked_until):
+                        print("[i] 签到页登录态已失效，正在后台恢复", flush=True)
+                        if _recover_sign_page(page, secrets):
+                            unhealthy = 0
+                            recovery_failures = 0
+                            ready_at = time.time()
+                            write_json(directory / "ready.json",
+                                       {"status": "ready", "page_ready_at": ready_at})
+                        else:
+                            recovery_blocked_until = now + RECOVERY_COOLDOWN_SECONDS
             # Dispatch observation and route callbacks while waiting for a code.
             page.wait_for_timeout(50)
             continue
@@ -836,39 +981,82 @@ def serve_prepared(ctx, page, secrets: dict, directory: Path) -> None:
         if not isinstance(code, str) or len(code) != 4 or not code.isascii() or not code.isdigit():
             raise ValueError("签到码必须是四位数字")
         last_request = sequence
-        if (directory / "stop.json").exists():
+        if stopped():
             return
         timings = {"detected_at": request.get("detected_at"), "prewarmed_page_ready": ready_at}
+
         def on_stage(name, when):
             timings[name] = when
             if name == "verification_required":
                 write_json(directory / f"progress-{sequence}.json", {"status": name, "sign_code": code})
 
-        session_invalid = False
-        try:
-            if not prepared_page_ready(page):
-                session_invalid = True
+        def attempt() -> SignResult:
+            try:
+                return sign_with_code(ctx, page, code, on_stage=on_stage, cancelled=stopped)
+            except SignPreparationError as exc:
+                return SignResult("failure", code, str(exc))
+            except Exception as exc:  # noqa: BLE001 - an error never proves a sign-in
+                return SignResult("unknown", code, f"浏览器操作异常：{exc}")
+
+        request_started = time.monotonic()
+        detected = request.get("detected_at")
+        recent = (not isinstance(detected, (int, float)) or isinstance(detected, bool)
+                  or time.time() - detected <= REJECTED_RETRY_WINDOW_SECONDS)
+        # A class may ask for the code more than once, and the platform may
+        # reject a submission while its verification session is still settling.
+        # Only a definite rejection (401/403/not logged in) is repeated: a
+        # timeout or unknown result may already have signed the student in.
+        attempts = 0
+        while True:
+            attempts += 1
+            if not _page_usable(page):
+                # A code can arrive just after the prepared login expired, or
+                # after a failure above. Rebuild the page first; never type a
+                # code onto an unverified page.
+                _recover_sign_page(page, secrets)
+            elif time.time() - ready_at >= PAGE_MAX_AGE_SECONDS:
+                print("[i] 签到页已打开较久，提交前先刷新验证会话", flush=True)
+                if _recover_sign_page(page, secrets):
+                    ready_at = time.time()
+            if not _page_usable(page):
                 result = SignResult("failure", code,
                                     "签到页或登录态已失效，请重新登录；本次未输入或提交签到码")
-            else:
-                result = sign_with_code(ctx, page, code,
-                                        on_stage=on_stage,
-                                        cancelled=lambda: (directory / "stop.json").exists())
-        except SignPreparationError as exc:
-            session_invalid = True
-            result = SignResult("failure", code, str(exc))
-        except Exception as exc:
-            session_invalid = True
-            result = SignResult("unknown", code, f"浏览器操作异常：{exc}")
+                break
+            result = attempt()
+            in_budget = time.monotonic() - request_started <= RETRY_DEADLINE_SECONDS
+            retry = (result.status == "failure" and recent and in_budget
+                     and not stopped() and attempts < REJECTED_MAX_ATTEMPTS
+                     and bool(SESSION_REJECTED_MESSAGE.search(result.message)))
+            if not retry:
+                break
+            print(f"[i] 平台拒绝本次签到（{result.message or '登录失效'}），"
+                  f"准备第 {attempts + 1} 次尝试：重新登录并刷新签到页", flush=True)
+            if not _recover_sign_page(page, secrets):
+                result = SignResult("failure", code,
+                                    f"{result.message}；自动重新登录未成功，请手动重新登录后再试")
+                break
+            ready_at = time.time()
+            backoff = min(8.0, 2.0 * attempts) * random.uniform(0.8, 1.2)
+            page.wait_for_timeout(int(backoff * 1000))
         write_json(directory / f"timing-{sequence}.json", timings)
         result.write(directory / f"result-{sequence}.json")
-        if session_invalid or (directory / "stop.json").exists():
+        if stopped():
             return
         # Return to a fresh, empty keypad while waiting for another sign-in in
         # the same lesson. Never reuse the previous four digits or response.
-        ensure_logged_in(page, secrets)
-        open_sign_in(page)
-        ready_at = time.time()
+        # The full reload is deliberate: a keypad that kept its four digits
+        # could submit the previous code for the next one.
+        if _recover_sign_page(page, secrets):
+            recovery_failures = 0
+            ready_at = time.time()
+        else:
+            recovery_failures += 1
+            if recovery_failures >= RECOVERY_FAILURES_BEFORE_EXIT:
+                # Keep a page that cannot regain a login from silently eating
+                # the class's remaining codes; the dispatcher will start a
+                # fresh browser for the next one.
+                print("[warn] 签到页多次无法恢复，交由下一次签到重新打开浏览器", flush=True)
+                return
 
 
 def sign_worker(argv=None) -> int:

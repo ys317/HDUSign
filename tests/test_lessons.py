@@ -239,6 +239,29 @@ class ContinuousMonitorTests(unittest.TestCase):
                 monitor.cmd_run_live(self.cfg, self.stop)
         self.assertEqual(self.clock.now, 120)
 
+    def test_manual_start_waits_for_a_stream_that_has_not_opened_yet(self):
+        # 没有课表计划时手动开始监控：开课前平台还没推流是正常状态，
+        # 不应立即判为"监控异常"，而应有界等待。
+        with ExitStack() as stack:
+            f = self.setup_pipeline(stack)
+            def resolve():
+                if self.clock.now < 30:
+                    raise live.LiveNotStarted("尚未开始")
+                return f.stream
+            f.client.resolve.side_effect = resolve
+            monitor.cmd_run_live(self.cfg, self.stop)
+        f.source.assert_called_once()
+        self.assertEqual(self.stop.waits, [10, 10, 10])
+
+    def test_manual_start_unstarted_stream_fails_after_the_recovery_window(self):
+        with ExitStack() as stack:
+            f = self.setup_pipeline(stack)
+            f.client.resolve.side_effect = live.LiveNotStarted("尚未开始")
+            with self.assertRaises(live.LiveNotStarted):
+                monitor.cmd_run_live(self.cfg, self.stop)
+        self.assertEqual(self.clock.now, 120)
+        f.source.assert_not_called()
+
     def test_selected_single_lesson_has_extended_deadline(self):
         with ExitStack() as stack:
             self.cfg["continuous_course"] = asdict(lessons(1)[0])

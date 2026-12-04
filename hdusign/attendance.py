@@ -133,6 +133,11 @@ class AutoSigner:
         self._captcha_boost = captcha_boost
         self._prepare_requested = False
         self._prepare_failed = False
+        # A failed preparation must not disable prewarming for the rest of the
+        # class: every later code would then pay a cold browser start and miss
+        # the short-lived sign-in code. Retry with escalating, bounded backoff.
+        self._prepare_failures = 0
+        self._next_prepare_at = 0.0
         self._session: _BrowserSession | None = None
         self._detected_at: float | None = None
 
@@ -150,8 +155,9 @@ class AutoSigner:
     def prepare(self) -> bool:
         """Warm the sign-in page without providing or submitting any code."""
         with self._condition:
-            if (not self._prewarm_browser or self._closing or self._stop.is_set()
-                    or self._prepare_failed):
+            if (not self._prewarm_browser or self._closing or self._stop.is_set()):
+                return False
+            if self._prepare_failed and time.monotonic() < self._next_prepare_at:
                 return False
             if self._session is None:
                 self._prepare_requested = True
@@ -214,7 +220,9 @@ class AutoSigner:
                     pending, self._pending = self._pending, None
                     self._active_code = pending[0] if pending is not None else None
                     self._prepare_requested = False
-                if self._prewarm_browser and self._session is None and not self._prepare_failed:
+                if (self._prewarm_browser and self._session is None
+                        and (not self._prepare_failed
+                             or time.monotonic() >= self._next_prepare_at)):
                     self._prepare_browser()
                 if pending is None:
                     continue
@@ -248,9 +256,19 @@ class AutoSigner:
         except Exception as exc:
             session.close()
             self._session = None
-            self._prepare_failed = True
+            self._record_prepare_failure()
             if not self._stop.is_set():
                 print(f"[autosign] 页面预备未完成，确认码后再打开：{exc}")
+        else:
+            self._prepare_failed = False
+            self._prepare_failures = 0
+            self._next_prepare_at = 0.0
+
+    def _record_prepare_failure(self) -> None:
+        self._prepare_failed = True
+        self._prepare_failures += 1
+        self._next_prepare_at = time.monotonic() + min(
+            60.0, 5.0 * 2 ** min(self._prepare_failures - 1, 4))
 
     @staticmethod
     def _terminate_child(proc) -> None:
@@ -324,7 +342,7 @@ class AutoSigner:
                 result = SignResult("unknown", code, f"无法确认签到结果：{exc}")
                 self._session.close()
                 self._session = None
-                self._prepare_failed = True
+                self._record_prepare_failure()
             self._notify_result(result)
             return
         cmd = browser_command("--sign", code)

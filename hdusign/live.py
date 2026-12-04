@@ -287,8 +287,7 @@ def _checked_payload(response, *, action: str) -> dict:
             raise LiveTransientError("课堂直播平台暂时无法读取课程，请稍后重试。" if action == "list"
                                      else "课堂直播平台暂时无法提供音频，请稍后重试。")
         if response.status_code != 200:
-            raise LiveError("课堂直播平台暂时无法读取课程，请稍后重试。" if action == "list"
-                            else "课堂直播平台暂时无法提供音频，请稍后重试。")
+            raise LiveError(f"课堂直播平台返回异常状态 HTTP {response.status_code}，请重新登录直播后重试。")
         payload = None
         try:
             payload = response.json()

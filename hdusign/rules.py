@@ -98,6 +98,10 @@ _DIGIT_CHARS = "0-9" + "".join(CN_DIGITS)
 _DIGIT_RUN = re.compile(f"[{_DIGIT_CHARS}]+")
 _CODE = re.compile(f"(?<![{_DIGIT_CHARS}])[0-9]{{4}}(?![{_DIGIT_CHARS}])")
 _NUMERIC_PREFIX = re.compile(f"[{_DIGIT_CHARS}][\\s.,，。．·、]*$")
+_SPOKEN_RUN = re.compile(f"[{''.join(CN_DIGITS)}]{{4,}}")
+# 紧跟这些量词/时间单位的中文数字是年份、价格、时长，不是报码。
+_SPOKEN_UNIT_AFTER = "年月日号点元块岁度米秒分时个位条项届级期次天周更层"
+_SPOKEN_UNIT_BEFORE = "第"
 
 
 def _repeated_code(run: str) -> Optional[str]:
@@ -127,6 +131,25 @@ def _convert_run(s: str) -> str:
     if all(ch in CN_DIGITS for ch in s) and (code := _repeated_code(s)):
         return "".join(CN_DIGITS[ch] for ch in code)
     return s
+
+
+def spoken_code_in_sentence(text: str) -> bool:
+    """句中出现的中文口播四位数字（如"三二二三"）是否像报码。
+
+    老师报码常夹在句子里（"好，下一个是三二二三"）而没有触发关键词；中文数字
+    连续四位在课堂说话里几乎只可能是码。仍排除"二零二六年""第三二二三"这类
+    带单位或序数的说法，避免年份/编号误报。
+    """
+    for match in _SPOKEN_RUN.finditer(text):
+        run = match.group()
+        if match.start() > 0 and text[match.start() - 1] in _SPOKEN_UNIT_BEFORE:
+            continue
+        following = text[match.end():match.end() + 1]
+        if following and following in _SPOKEN_UNIT_AFTER:
+            continue
+        if len(run) == 4 or _repeated_code(run):
+            return True
+    return False
 
 
 def extract_codes(text: str) -> Tuple[str, List[str]]:
@@ -259,9 +282,11 @@ class SignInWatcher:
 
         norm, codes = extract_codes(text)
         if not self.active:
-            # 窗口未开时只认" essentially 就是一个码"的短句, 避免长句里的年份等误报
+            # 窗口未开时：ASCII 四位数字要求整句近似只有一个码（避免年份/价格误报）；
+            # 中文口播的四位数字（"三二二三"）允许夹在句子里，见 spoken_code_in_sentence。
             residue = norm.replace(str(codes[0]), "", 1) if codes else norm
-            if not codes or len(residue.strip()) > 4:
+            if not codes or (len(residue.strip()) > 4
+                             and not spoken_code_in_sentence(text)):
                 return []
         return self._commit(text, [code for code in codes if code not in early_sent])
 

@@ -18,7 +18,12 @@ import numpy as np
 
 from hdusign.audio import SAMPLE_RATE
 from hdusign.processes import hidden_subprocess_options
-from hdusign.runtime import FFMPEG_BINARY, external_subprocess_kwargs, resource_root
+from hdusign.runtime import (
+    FFMPEG_BINARY,
+    external_subprocess_env,
+    external_subprocess_kwargs,
+    resource_root,
+)
 
 
 # Absorb a network catch-up burst or a slow recognizer without losing audio.
@@ -44,6 +49,10 @@ _TLS_ERRORS = (b"certificate verify failed", b"certificate verification failed",
                b"0x80092012", b"0x80092013", b"0x800b0101", b"0x800b0109",
                b"0x800b010c", b"0x800b010f")
 _UNSUPPORTED_FORMAT = "该直播格式暂不支持后台音频，请切回系统声音监听。"
+# Hosts whose certificate revocation endpoints were proven unreachable in this
+# process. Reconnects must not pay the ~11s Schannel failure every time.
+_REVOCATION_CACHE: dict[str, float] = {}
+_REVOCATION_CACHE_SECONDS = 600.0
 
 
 class MediaError(RuntimeError):
@@ -86,12 +95,19 @@ def _checked_headers(headers: dict | None) -> dict[str, str]:
     return result
 
 
-def _tls_options(executable: str) -> list[str]:
+def _tls_options(executable: str, *, insecure: bool = False) -> list[str]:
     """Use the bundled decoder's Windows trust store, or an external CA bundle."""
     try:
         metadata = json.loads(Path(executable).with_name("SOURCE.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         metadata = {}
+    if insecure:
+        # Only used after the same URL, host and certificate chain were already
+        # validated by requests (the backend the API uses). FFmpeg's Schannel
+        # implementation hard-fails with 0x80092013 when the revocation
+        # (CRL/OCSP) endpoints are unreachable, where browsers soft-fail; there
+        # is no FFmpeg switch between "full verify" and "no verify".
+        return ["-tls_verify", "0"]
     # Schannel validates both trust and peer identity with Windows. Its FFmpeg
     # backend does not consume ca_file; all backends still require verification.
     if isinstance(metadata, dict) and metadata.get("tls_backend") == "schannel":
@@ -120,7 +136,8 @@ class FFmpegAudioSource:
     """
 
     def __init__(self, url: str, headers: dict | None = None,
-                 chunk_seconds: float = 0.25, executable: str | None = None):
+                 chunk_seconds: float = 0.25, executable: str | None = None,
+                 *, bypass_proxy: bool = False):
         if (not isinstance(url, str) or not url.strip()
                 or any(ord(char) < 32 or ord(char) == 127 for char in url)):
             raise MediaError("直播音频地址无效，请重新打开直播页面。", kind="terminal")
@@ -134,8 +151,27 @@ class FFmpegAudioSource:
         self.headers = _checked_headers(headers)
         self.chunk_frames = int(SAMPLE_RATE * chunk_seconds)
         self.executable = executable
+        # 与 live.py 的 API 会话保持一致：bypass_proxy 时两边都不走代理。
+        # FFmpeg 默认会自行读取 http_proxy 环境变量，API 绕过代理而拉流仍走
+        # 代理时，会表现为"接口拿到 URL，但下载音频失败（403/TLS/超时）"。
+        self.bypass_proxy = bool(bypass_proxy)
+        # 仅在证书链已由 requests 验证、且 Schannel 吊销检查不可用时由
+        # chunks() 置为 True；不会跳过首次的完整校验。
+        self.insecure_tls = False
         self.discontinuities = 0
         self.skipped_seconds = 0.0
+
+    def _subprocess_kwargs(self) -> dict:
+        """FFmpeg 子进程环境；bypass_proxy 时清除代理变量，其余情况沿用继承环境。"""
+        options = dict(external_subprocess_kwargs())
+        if not self.bypass_proxy:
+            return options
+        env = dict(options.get("env") or external_subprocess_env())
+        for name in ("http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY",
+                     "all_proxy", "ALL_PROXY"):
+            env.pop(name, None)
+        options["env"] = env
+        return options
 
     def _command(self, executable: str) -> list[str]:
         command = [str(executable), "-hide_banner", "-loglevel", "error", "-nostats",
@@ -158,7 +194,7 @@ class FFmpegAudioSource:
                         "-format_whitelist", "flv"]
             if parsed.scheme.lower() == "https":
                 command += ["-protocol_whitelist", "https,tcp,tls,httpproxy",
-                            *_tls_options(executable)]
+                            *_tls_options(executable, insecure=self.insecure_tls)]
             else:
                 # TLS-only options are rejected as unused on plain HTTP input.
                 # Block HTTPS redirects here instead of silently using FFmpeg's
@@ -177,6 +213,85 @@ class FFmpegAudioSource:
         return command
 
     def chunks(self, stop: threading.Event | None = None) -> Iterator[np.ndarray]:
+        """Open one stream, retrying once without Schannel revocation checks.
+
+        FFmpeg's Schannel backend cannot complete when CRL/OCSP is unreachable
+        (0x80092013) while browsers treat that as a soft failure.  Only when the
+        same URL/host/certificate chain has just been validated through
+        requests (the API's trust store) do we re-open the stream without the
+        revocation check; a failed preflight keeps the original error.
+        """
+        if stop is not None and stop.is_set():
+            return
+        if self.insecure_tls:
+            yield from self._stream_once(stop)
+            return
+        if self.remote and self._revocation_cached() and self._tls_chain_validates():
+            # A reconnect to a host that already proved revocation-offline
+            # skips the failing verified attempt; the chain is re-validated
+            # through requests first, exactly like the fallback path.
+            self.insecure_tls = True
+            yield from self._stream_once(stop)
+            return
+        try:
+            yield from self._stream_once(stop)
+        except MediaError as exc:
+            if not (self.remote and exc.kind == "tls_revocation"):
+                raise
+            if not self._tls_chain_validates():
+                raise
+            print("[warn] 直播证书吊销检查不可用（0x80092013，浏览器同样会忽略）。"
+                  "已用与接口相同的信任库验证该地址的证书链，本次改用免吊销检查拉流。",
+                  flush=True)
+            self.insecure_tls = True
+            self._remember_revocation()
+            yield from self._stream_once(stop)
+
+    def _revocation_cached(self) -> bool:
+        try:
+            host = (urlsplit(self.url).hostname or "").lower()
+        except ValueError:
+            return False
+        return bool(host) and time.monotonic() < _REVOCATION_CACHE.get(host, 0.0)
+
+    def _remember_revocation(self) -> None:
+        try:
+            host = (urlsplit(self.url).hostname or "").lower()
+        except ValueError:
+            return
+        if host:
+            _REVOCATION_CACHE[host] = time.monotonic() + _REVOCATION_CACHE_SECONDS
+
+    def _tls_chain_validates(self) -> bool:
+        """Validate the media URL like the API does (requests + certifi)."""
+        try:
+            import requests
+        except Exception:  # noqa: BLE001
+            return False
+        session = requests.Session()
+        session.trust_env = not self.bypass_proxy
+        try:
+            response = session.get(self.url, headers=self.headers, stream=True,
+                                   timeout=(8, 15), allow_redirects=False)
+            try:
+                if response.status_code != 200:
+                    return False
+                head = b""
+                for part in response.iter_content(1024):
+                    head += part
+                    if len(head) >= 8:
+                        break
+                # The FLV header proves this is the real media origin, not a
+                # captive portal or login page that happens to answer 200.
+                return head[:3] == b"FLV"
+            finally:
+                response.close()
+        except Exception:  # noqa: BLE001
+            return False
+        finally:
+            session.close()
+
+    def _stream_once(self, stop: threading.Event | None = None) -> Iterator[np.ndarray]:
         if stop is not None and stop.is_set():
             return
         command = self._command(self.executable or find_ffmpeg())
@@ -185,7 +300,7 @@ class FFmpegAudioSource:
             process = subprocess.Popen(command, stdin=subprocess.DEVNULL,
                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                        bufsize=0, **hidden_subprocess_options(),
-                                       **external_subprocess_kwargs())
+                                       **self._subprocess_kwargs())
         except (OSError, ValueError):
             # Do not retain CalledProcessError/TimeoutExpired or a chained
             # exception: those can contain the signed URL and Cookie arguments.
@@ -242,6 +357,9 @@ class _Decoder:
         self.unsupported_format = False
         self.auth_failed = False
         self.tls_failed = False
+        self.invalid_content = False
+        self.protocol_rejected = False
+        self.revocation_offline = False
         self.received = False
         self.last_data = time.monotonic()
         self.reader = threading.Thread(target=self._read_audio,
@@ -326,8 +444,27 @@ class _Decoder:
                 if (b"format not on whitelist" in message
                         or b"not detecting m3u8/hls" in message):
                     self.unsupported_format = True
+                # Any other whitelist rejection is a protocol-level refusal
+                # (for example an HTTP input redirected to HTTPS), not a
+                # transient network blip; retrying it wastes the class window.
+                if b"not on whitelist" in message:
+                    if b"protocol" in message:
+                        self.protocol_rejected = True
+                    else:
+                        self.unsupported_format = True
+                # A 200 response whose body is an HTML/login/error page fails
+                # probing without an HTTP status line. Treat it as terminal
+                # instead of downloading garbage and retrying to the deadline.
+                if (b"invalid data found when processing input" in message
+                        or b"could not find codec parameters" in message):
+                    self.invalid_content = True
                 if _HTTP_AUTH_ERROR.search(message):
                     self.auth_failed = True
+                if b"0x80092013" in message:
+                    # CRYPT_E_REVOCATION_OFFLINE: the certificate chain cannot
+                    # be checked against CRL/OCSP on this network. Browsers
+                    # soft-fail this; FFmpeg's Schannel backend hard-fails.
+                    self.revocation_offline = True
                 if any(pattern in message for pattern in _TLS_ERRORS):
                     self.tls_failed = True
                 tail = message[-128:]
@@ -381,13 +518,21 @@ class _Decoder:
             # a final HTTP/TLS error must not arrive after a generic exit error
             # has already been published to the monitor.
             if not self.stopping():
-                if self.tls_failed and self.error_kind != "terminal":
+                if self.revocation_offline and self.error_kind != "terminal":
+                    self._fail("直播服务器证书吊销检查失败（本机无法访问证书吊销服务器，0x80092013）。",
+                               "tls_revocation")
+                elif self.tls_failed and self.error_kind != "terminal":
                     self._fail("直播服务器证书校验失败，请检查系统时间或联系直播平台。", "terminal")
                 elif not self.error:
                     if self.unsupported_format:
                         self._fail(_UNSUPPORTED_FORMAT, "terminal")
+                    elif self.protocol_rejected:
+                        self._fail("直播地址发生了不受支持的连接跳转，请重新登录直播后重试。", "terminal")
                     elif self.auth_failed:
                         self._fail("直播音频凭据已失效或访问被拒绝，需要刷新直播连接。", "auth")
+                    elif self.invalid_content and not self.received:
+                        self._fail("直播地址返回的内容不是音频流（可能登录已失效），请重新登录直播后重试。",
+                                   "terminal")
                     elif self.no_audio or (code == 0 and not self.received):
                         self._fail("直播没有可用音轨，请确认直播已开始且包含声音。", "no_audio")
                     elif code is not None and code != 0:

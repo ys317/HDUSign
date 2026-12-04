@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import closing
+import random
 import sys
 import threading
 import time
@@ -231,6 +232,9 @@ def cmd_run_live(cfg: dict, stop=None) -> None:
     asr = watcher = None
     failures = auth_failures = 0
     outage_started = None
+    # 保留"尚未开始"的原始原因：有界等待超时后应告诉用户真正的原因，
+    # 而不是一路套上"两分钟内未能恢复"。
+    not_started_message = ""
     last_error = "直播连接暂时不可用。"
     retry_delays = (2.0, 5.0, 10.0, 20.0, 30.0)
     recovery_seconds = 120.0
@@ -283,6 +287,8 @@ def cmd_run_live(cfg: dict, stop=None) -> None:
                         outage_started = None
                         continue
                 if recovery_expired():
+                    if not_started_message and plan is None:
+                        raise LiveNotStarted(not_started_message) from None
                     raise recovery_failed() from None
                 try:
                     # Refresh only this lesson's playback credentials. API
@@ -290,6 +296,7 @@ def cmd_run_live(cfg: dict, stop=None) -> None:
                     resolving_at = time.monotonic()
                     diagnostics.mark("stream_resolve_started", course_id=str(client.course_id))
                     stream = client.resolve()
+                    not_started_message = ""
                     diagnostics.mark("stream_resolved", course_id=str(client.course_id),
                                      request_seconds=round(time.monotonic() - resolving_at, 3))
                     if stop.is_set():
@@ -311,7 +318,10 @@ def cmd_run_live(cfg: dict, stop=None) -> None:
                             continue
                     source = FFmpegAudioSource(
                         stream.url, headers=stream.headers,
-                        chunk_seconds=float(cfg.get("chunk_seconds", 0.25)), executable=executable)
+                        chunk_seconds=float(cfg.get("chunk_seconds", 0.25)), executable=executable,
+                        # 与 live.py 的 API 会话使用同一代理策略：接口绕过代理时
+                        # 拉流也必须绕过，否则会出现"API 成功、音频下载失败"。
+                        bypass_proxy=bool((cfg.get("browser") or {}).get("bypass_proxy", False)))
                     diagnostics.begin_stream(client.course_id)
 
                     def live_chunks():
@@ -373,8 +383,11 @@ def cmd_run_live(cfg: dict, stop=None) -> None:
                         print("[i] 本节直播已结束，监控已停止。")
                     break
                 except (MediaError, LiveError) as exc:
+                    # Both classes promise curated, credential-free messages;
+                    # keep them so a later log review can tell which layer failed.
                     diagnostics.mark("stream_error", error_type=type(exc).__name__,
-                                     course_id=str(client.course_id))
+                                     course_id=str(client.course_id),
+                                     message=str(exc), kind=getattr(exc, "kind", ""))
                     if stop.is_set():
                         break
                     if (plan is not None and plan.window(time.time()) != (current_lesson, deadline)
@@ -385,6 +398,20 @@ def cmd_run_live(cfg: dict, stop=None) -> None:
                                 and scheduled_start - EARLY_START <= time.time() < scheduled_start + recovery_seconds)
                     break_until = plan.break_until(time.time()) if plan is not None else None
                     waiting_for_class = isinstance(exc, LiveNotStarted) and break_until is not None
+                    if isinstance(exc, LiveNotStarted) and plan is None:
+                        # Manually starting a monitor before the platform opens the
+                        # stream is normal (pre-class). Failing instantly turned
+                        # this into a red "监控异常" with no usable explanation, so
+                        # wait inside the same bounded recovery window instead.
+                        not_started_message = str(exc)
+                        if outage_started is None:
+                            outage_started = time.monotonic()
+                        if recovery_expired():
+                            raise LiveNotStarted(not_started_message) from None
+                        print("[i] 直播尚未开始，10 秒后重试连接。", flush=True)
+                        if stop.wait(10.0):
+                            break
+                        continue
                     if not exc.retryable and not starting and not waiting_for_class:
                         raise
                     if starting:
@@ -422,12 +449,18 @@ def cmd_run_live(cfg: dict, stop=None) -> None:
                     failures += 1
                     if recovery_expired():
                         raise recovery_failed() from None
-                    delay = min(retry_delays[min(failures - 1, len(retry_delays) - 1)],
-                                recovery_seconds - (now - outage_started))
+                    delay = retry_delays[min(failures - 1, len(retry_delays) - 1)]
+                    # 抖动：多账号/多课堂同时失败时不要在同一秒一起重试，
+                    # 否则会把平台的并发限制变成持续性的拉流超时。
+                    delay *= random.uniform(0.85, 1.15)
+                    delay = min(delay, recovery_seconds - (now - outage_started))
                     if plan is not None:
                         delay = min(delay, max(0.0, deadline - time.time()))
                     print("[i] 直播状态: 正在重连")
-                    print(f"[!] {last_error} {delay:g} 秒后重试（连续第 {failures} 次）。")
+                    # 失败类别（transient/auth/no_audio/unsupported/tls）是区分
+                    # "获取 URL 失败"与"拉流失败"的唯一现场线索，必须留在日志里。
+                    print(f"[!] {last_error}（类别 {getattr(exc, 'kind', type(exc).__name__)}）"
+                          f"{delay:g} 秒后重试（连续第 {failures} 次）。", flush=True)
                     if stop.wait(delay):
                         break
     except KeyboardInterrupt:

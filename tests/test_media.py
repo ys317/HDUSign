@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import io
+import os
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -18,6 +19,95 @@ import numpy as np
 
 from hdusign import media
 from hdusign.processes import hidden_subprocess_options
+
+
+class RevocationFallbackTests(unittest.TestCase):
+    def source(self):
+        return media.FFmpegAudioSource("https://example.invalid/live.flv")
+
+    def test_insecure_tls_option_skips_only_verification(self):
+        source = self.source()
+        source.insecure_tls = True
+        command = source._command("ffmpeg.exe")
+        index = command.index("-tls_verify")
+        self.assertEqual(command[index + 1], "0")
+
+    def test_revocation_failure_reopens_after_a_successful_preflight(self):
+        source = self.source()
+        calls = []
+
+        def once(stop=None):
+            calls.append(source.insecure_tls)
+            if len(calls) == 1:
+                raise media.MediaError("证书吊销检查失败", kind="tls_revocation")
+                yield  # pragma: no cover
+            yield np.zeros(4, dtype=np.float32)
+
+        source._stream_once = once
+        with patch.object(source, "_tls_chain_validates", return_value=True):
+            chunks = list(source.chunks())
+        self.assertEqual(calls, [False, True])
+        self.assertTrue(source.insecure_tls)
+        self.assertEqual(len(chunks), 1)
+
+    def test_revocation_failure_is_not_retried_when_the_preflight_fails(self):
+        source = self.source()
+
+        def once(stop=None):
+            raise media.MediaError("证书吊销检查失败", kind="tls_revocation")
+            yield  # pragma: no cover
+
+        source._stream_once = once
+        with patch.object(source, "_tls_chain_validates", return_value=False):
+            with self.assertRaises(media.MediaError):
+                list(source.chunks())
+        self.assertFalse(source.insecure_tls)
+
+    def test_a_host_already_known_offline_skips_the_failed_verified_attempt(self):
+        source = self.source()
+        calls = []
+
+        def once(stop=None):
+            calls.append(source.insecure_tls)
+            yield np.zeros(4, dtype=np.float32)
+
+        source._stream_once = once
+        with patch.object(source, "_revocation_cached", return_value=True), \
+                patch.object(source, "_tls_chain_validates", return_value=True):
+            list(source.chunks())
+        self.assertEqual(calls, [True])
+        self.assertTrue(source.insecure_tls)
+
+    def test_preflight_requires_the_flv_header(self):
+        source = self.source()
+
+        class Response:
+            status_code = 200
+            def iter_content(self, size):
+                yield b"<html>login</html>"
+            def close(self):
+                pass
+
+        class Session:
+            trust_env = True
+            def get(self, *args, **kwargs):
+                return Response()
+            def close(self):
+                pass
+
+        with patch("requests.Session", return_value=Session()):
+            self.assertFalse(source._tls_chain_validates())
+
+        class FlvResponse(Response):
+            def iter_content(self, size):
+                yield b"FLV\x01\x05\x00\x00\x00\x09"
+
+        class FlvSession(Session):
+            def get(self, *args, **kwargs):
+                return FlvResponse()
+
+        with patch("requests.Session", return_value=FlvSession()):
+            self.assertTrue(source._tls_chain_validates())
 
 
 class FakePipe:
@@ -187,6 +277,19 @@ class MediaTests(unittest.TestCase):
         self.assertFalse(self.options.get("shell", False))
         self.assertEqual(process.args, [])
         self.assert_released(process)
+
+    def test_bypass_proxy_clears_the_proxy_environment_for_ffmpeg(self):
+        # API 会话（live.py）在 bypass_proxy 时不走代理；FFmpeg 默认会读取
+        # http_proxy 环境变量，两者不一致就会出现"接口成功、下载音频失败"。
+        with patch.dict(os.environ, {"http_proxy": "http://127.0.0.1:7890",
+                                     "HTTPS_PROXY": "http://127.0.0.1:7890"}):
+            direct = media.FFmpegAudioSource("https://example.invalid/live.flv",
+                                             bypass_proxy=True)
+            environment = direct._subprocess_kwargs()["env"]
+            self.assertNotIn("http_proxy", environment)
+            self.assertNotIn("HTTPS_PROXY", environment)
+            proxied = media.FFmpegAudioSource("https://example.invalid/live.flv")
+            self.assertNotIn("env", proxied._subprocess_kwargs())
 
     def test_plain_http_has_no_unused_tls_options_or_unverified_https_redirect(self):
         process = FakeProcess(np.zeros(160, dtype="<f4").tobytes())

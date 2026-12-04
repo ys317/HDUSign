@@ -174,9 +174,14 @@ def worker_main(argv):
         return 0
     except Exception as exc:
         # Never return requests, signed URLs, cookies, credentials or tracebacks.
+        # MediaError carries the curated audio-layer reason (auth / no audio /
+        # format / TLS / timeout); replacing it with a generic message is what
+        # made "后台获取课程音频失败" impossible to diagnose from the GUI.
         from hdusign.live import LiveError
         from hdusign.location import LocationError
-        message = str(exc) if isinstance(exc, (LiveError, LocationError)) else "账号任务失败，请检查网络、登录状态和运行环境。"
+        from hdusign.media import MediaError
+        message = (str(exc) if isinstance(exc, (LiveError, LocationError, MediaError))
+                   else "账号任务失败，请检查网络、登录状态和运行环境。")
         print("[错误] " + message, flush=True)
         write_json(directory / "result.json", {"ok": False, "message": message})
         return 1

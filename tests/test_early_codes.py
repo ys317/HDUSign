@@ -11,6 +11,32 @@ from hdusign.monitor import AudioClock, make_watcher, run_pipeline
 from hdusign.rules import RuleMatcher, SignInWatcher
 
 
+class SpokenSentenceCodeTests(unittest.TestCase):
+    """老师把四位码夹在整句里时（"在三二二三"）也要能报出来。"""
+
+    def setUp(self):
+        self.clock = AudioClock()
+        self.watcher = SignInWatcher(log_file=os.devnull, clock=self.clock)
+        self.watcher.on_prepare = Mock()
+
+    def feed(self, text):
+        return self.watcher.feed(text, final=True)
+
+    def test_four_spoken_digits_inside_a_sentence_are_detected(self):
+        text = "水域再一个在三二二三"
+        self.assertEqual(self.feed(text), [("3223", text)])
+        self.assertEqual([code for code, _ in self.watcher.codes_found], ["3223"])
+
+    def test_year_and_ordinal_spoken_digits_are_not_codes(self):
+        for text in ("我们看二零二六年的数据", "第三二二三测点接下去我们继续看波形", "一二三四五"):
+            with self.subTest(text=text):
+                self.assertEqual(self.feed(text), [])
+
+    def test_repeated_spoken_code_is_detected(self):
+        text = "六六零九六六零九"
+        self.assertEqual(self.feed(text), [("6609", text)])
+
+
 class EarlyCodeTests(unittest.TestCase):
     def setUp(self):
         self.clock = AudioClock()

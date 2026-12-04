@@ -16,6 +16,17 @@ from hdusign.__main__ import main as app_main
 from hdusign.attendance import AutoSigner, SignResult, _BrowserSession, write_json
 
 
+def worker_page():
+    """Mock page whose wait_for_timeout sleeps like Playwright's.
+
+    A Mock returns immediately, which turns serve_prepared's idle loop into a
+    hot spin and starves the test thread on some runs.
+    """
+    page = Mock()
+    page.wait_for_timeout.side_effect = lambda milliseconds: time.sleep(milliseconds / 1000)
+    return page
+
+
 def wait_for(predicate, seconds=3):
     deadline = time.monotonic() + seconds
     while not predicate():
@@ -107,6 +118,19 @@ class PreparedSchedulerTests(unittest.TestCase):
         session.submit.assert_not_called()
         session.close.assert_called_once()
 
+    def test_prepare_failure_retries_after_backoff_instead_of_disabling_prewarm(self):
+        signer = AutoSigner(Mock(), prewarm_browser=True)
+        self.addCleanup(signer.close)
+        session = Mock()
+        session.open.side_effect = RuntimeError("simulated page failure")
+        with patch("hdusign.attendance._BrowserSession", return_value=session), \
+                redirect_stdout(StringIO()):
+            signer.prepare()
+            wait_for(lambda: signer._prepare_failed)
+            self.assertFalse(signer.prepare(), "a failing preparation must back off, not retry immediately")
+            signer._next_prepare_at = 0.0
+            self.assertTrue(signer.prepare(), "prewarming must be retried after the backoff expires")
+
     def test_stop_interrupts_preparation_without_dispatching_a_pending_code(self):
         stop, entered = threading.Event(), threading.Event()
         session = Mock()
@@ -195,7 +219,7 @@ class WorkerProtocolTests(unittest.TestCase):
             stack.enter_context(patch.object(browser, "sign_with_code", side_effect=sign))
             def run():
                 try:
-                    browser.serve_prepared(None, Mock(), {}, folder)
+                    browser.serve_prepared(None, worker_page(), {}, folder)
                 except Exception as exc:
                     failures.append(exc)
             thread = threading.Thread(target=run)
@@ -224,20 +248,179 @@ class WorkerProtocolTests(unittest.TestCase):
                 browser.serve_prepared(None, Mock(), {}, folder)
             sign.assert_not_called()
 
-    def test_expired_prewarmed_page_reports_failure_without_typing_or_retry(self):
-        with tempfile.TemporaryDirectory() as temp, \
-                patch.object(browser, "ensure_logged_in") as login, \
-                patch.object(browser, "open_sign_in"), \
-                patch.object(browser, "prepared_page_ready", return_value=False), \
-                patch.object(browser, "sign_with_code") as sign:
+    def test_expired_prewarmed_page_reports_not_submitted_and_keeps_serving(self):
+        # An expired page is recovered first; when it cannot be proven usable
+        # the code is reported as not submitted (never typed onto the page) and
+        # the worker keeps serving so the next code is not a cold start.
+        with tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
             folder = Path(temp)
-            write_json(folder / "request-1.json", {"id": 1, "code": "1234"})
-            browser.serve_prepared(None, Mock(), {}, folder)
-            result = SignResult.read(folder / "result-1.json", "1234")
-            self.assertEqual(result.status, "failure")
-            self.assertIn("本次未输入或提交", result.message)
-            sign.assert_not_called()
-            login.assert_called_once()
+            login = stack.enter_context(patch.object(browser, "ensure_logged_in"))
+            stack.enter_context(patch.object(browser, "open_sign_in"))
+            stack.enter_context(patch.object(browser, "prepared_page_ready", return_value=False))
+            sign = stack.enter_context(patch.object(browser, "sign_with_code"))
+            failures = []
+
+            def run():
+                try:
+                    browser.serve_prepared(None, worker_page(), {}, folder)
+                except Exception as exc:  # pragma: no cover - surfaced below
+                    failures.append(exc)
+
+            thread = threading.Thread(target=run)
+            thread.start()
+            try:
+                wait_for(lambda: (folder / "ready.json").exists())
+                write_json(folder / "request-1.json",
+                           {"id": 1, "code": "1234", "detected_at": time.time()})
+                wait_for(lambda: (folder / "result-1.json").exists())
+                result = SignResult.read(folder / "result-1.json", "1234")
+                self.assertEqual(result.status, "failure")
+                self.assertIn("本次未输入或提交", result.message)
+                sign.assert_not_called()
+                self.assertGreaterEqual(login.call_count, 2)
+                self.assertTrue(thread.is_alive(), "a recoverable failure must not end the worker")
+            finally:
+                write_json(folder / "stop.json", {})
+                thread.join(3)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(failures, [])
+
+    def test_session_rejection_is_retried_once_after_relogin(self):
+        # A business-level authentication rejection proves the platform did not
+        # record a sign-in, so the same code may be submitted once more after
+        # the worker rebuilds its login.
+        with tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
+            folder = Path(temp)
+            stack.enter_context(patch.object(browser, "ensure_logged_in"))
+            stack.enter_context(patch.object(browser, "open_sign_in"))
+            stack.enter_context(patch.object(browser, "prepared_page_ready", return_value=True))
+            rejected = SignResult("failure", "1234", "签到接口返回业务状态 401")
+            accepted = SignResult("success", "1234", "签到成功")
+            sign = stack.enter_context(patch.object(
+                browser, "sign_with_code", side_effect=[rejected, accepted]))
+            failures = []
+
+            def run():
+                try:
+                    browser.serve_prepared(None, worker_page(), {}, folder)
+                except Exception as exc:  # pragma: no cover - surfaced below
+                    failures.append(exc)
+
+            thread = threading.Thread(target=run)
+            thread.start()
+            try:
+                wait_for(lambda: (folder / "ready.json").exists())
+                write_json(folder / "request-1.json",
+                           {"id": 1, "code": "1234", "detected_at": time.time()})
+                wait_for(lambda: (folder / "result-1.json").exists())
+                self.assertEqual(SignResult.read(folder / "result-1.json", "1234").status, "success")
+                self.assertEqual(sign.call_count, 2)
+            finally:
+                write_json(folder / "stop.json", {})
+                thread.join(3)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(failures, [])
+
+    def test_repeated_rejections_get_two_more_attempts(self):
+        # 401/403 can persist while the platform's session is settling; the
+        # worker retries the same code up to three attempts in total.
+        with tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
+            folder = Path(temp)
+            stack.enter_context(patch.object(browser, "ensure_logged_in"))
+            stack.enter_context(patch.object(browser, "open_sign_in"))
+            stack.enter_context(patch.object(browser, "prepared_page_ready", return_value=True))
+            stack.enter_context(patch.object(browser.random, "uniform", return_value=0.0))
+            rejected = SignResult("failure", "1234", "签到接口返回 HTTP 401")
+            accepted = SignResult("success", "1234", "签到成功")
+            sign = stack.enter_context(patch.object(
+                browser, "sign_with_code", side_effect=[rejected, rejected, accepted]))
+            failures = []
+
+            def run():
+                try:
+                    browser.serve_prepared(None, worker_page(), {}, folder)
+                except Exception as exc:  # pragma: no cover - surfaced below
+                    failures.append(exc)
+
+            thread = threading.Thread(target=run)
+            thread.start()
+            try:
+                wait_for(lambda: (folder / "ready.json").exists())
+                write_json(folder / "request-1.json",
+                           {"id": 1, "code": "1234", "detected_at": time.time()})
+                wait_for(lambda: (folder / "result-1.json").exists(), 10)
+                self.assertEqual(SignResult.read(folder / "result-1.json", "1234").status, "success")
+                self.assertEqual(sign.call_count, 3)
+            finally:
+                write_json(folder / "stop.json", {})
+                thread.join(3)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(failures, [])
+
+    def test_unknown_result_is_never_resubmitted(self):
+        with tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
+            folder = Path(temp)
+            stack.enter_context(patch.object(browser, "ensure_logged_in"))
+            stack.enter_context(patch.object(browser, "open_sign_in"))
+            stack.enter_context(patch.object(browser, "prepared_page_ready", return_value=True))
+            sign = stack.enter_context(patch.object(
+                browser, "sign_with_code",
+                return_value=SignResult("unknown", "1234", "等待验证或签到结果超时")))
+            failures = []
+
+            def run():
+                try:
+                    browser.serve_prepared(None, worker_page(), {}, folder)
+                except Exception as exc:  # pragma: no cover - surfaced below
+                    failures.append(exc)
+
+            thread = threading.Thread(target=run)
+            thread.start()
+            try:
+                wait_for(lambda: (folder / "ready.json").exists())
+                write_json(folder / "request-1.json",
+                           {"id": 1, "code": "1234", "detected_at": time.time()})
+                wait_for(lambda: (folder / "result-1.json").exists())
+                self.assertEqual(SignResult.read(folder / "result-1.json", "1234").status, "unknown")
+                self.assertEqual(sign.call_count, 1)
+            finally:
+                write_json(folder / "stop.json", {})
+                thread.join(3)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(failures, [])
+
+    def test_idle_page_supervision_recovers_an_expired_login(self):
+        with tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
+            folder = Path(temp)
+            stack.enter_context(patch.object(browser, "HEALTH_INTERVAL_SECONDS", .02))
+            stack.enter_context(patch.object(browser, "RECOVERY_COOLDOWN_SECONDS", .01))
+            state = {"usable": False}
+
+            def login(page, secrets, timeout_s=45):
+                state["usable"] = True
+
+            login_mock = stack.enter_context(patch.object(browser, "ensure_logged_in", side_effect=login))
+            stack.enter_context(patch.object(browser, "open_sign_in"))
+            stack.enter_context(patch.object(
+                browser, "prepared_page_ready", side_effect=lambda page: state["usable"]))
+            failures = []
+
+            def run():
+                try:
+                    browser.serve_prepared(None, worker_page(), {}, folder)
+                except Exception as exc:  # pragma: no cover - surfaced below
+                    failures.append(exc)
+
+            thread = threading.Thread(target=run)
+            thread.start()
+            try:
+                wait_for(lambda: login_mock.called, 3)
+                self.assertTrue(state["usable"])
+            finally:
+                write_json(folder / "stop.json", {})
+                thread.join(3)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(failures, [])
 
     def test_request_id_mismatch_is_rejected_without_submitting(self):
         with tempfile.TemporaryDirectory() as temp, patch.object(browser, "ensure_logged_in"), \

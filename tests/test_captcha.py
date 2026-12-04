@@ -145,6 +145,22 @@ class VerificationTests(unittest.TestCase):
         self.assertNotIn("verification_required", self.stages)
         self.assert_clean()
 
+    def test_blocked_submit_click_still_handles_the_verification_control(self):
+        # 弹层在点击「签到」时弹出并遮住按钮，点击会超时；此时仍应处理验证控件，
+        # 而不是直接返回「未能确认本次签到提交」。
+        self.page.captcha = True
+        self.verify_click.return_value = True
+        def click(page, selector, text, **kwargs):
+            self.on_click(page, selector, text)
+            if text == "签到":
+                raise browser.PlaywrightTimeoutError("intercepted by verification popup")
+        self.click.side_effect = click
+        self.page.later(3, lambda: setattr(self.page, "stopped", True))
+        with self.assertRaises(InterruptedError):
+            self.sign()
+        self.verify_click.assert_called()
+        self.assertIn("verification_clicked", self.stages)
+
     def test_single_click_is_not_repeated_if_challenge_remains(self):
         self.page.captcha = True
         self.verify_click.return_value = True

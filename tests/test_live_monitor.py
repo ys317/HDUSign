@@ -56,6 +56,8 @@ class LiveMonitorTests(unittest.TestCase):
 
     def setup_pipeline(self, stack, factory=None):
         stack.enter_context(patch.object(monitor.time, "monotonic", self.clock))
+        # 重连退避带 ±15% 抖动；测试固定为 1.0 以保留确定的退避序列断言。
+        stack.enter_context(patch.object(monitor.random, "uniform", return_value=1.0))
         client = MagicMock()
         client.__enter__.return_value = client
         stream = SimpleNamespace(url="https://example.invalid/live.flv", headers={})
