@@ -1,6 +1,6 @@
 ﻿# ====== 音频采集 ======
 device: null # 输出设备(扬声器)名称关键词, null=系统默认; 用 `python -m hdusign devices` 查看列表
-chunk_seconds: 0.25 # 每次送给 ASR 的音频块长度
+chunk_seconds: 0.08 # 每 80 毫秒送入一次音频，已有配置仍使用原值
 
 # ====== 启动音频诊断 ======
 diagnostics:

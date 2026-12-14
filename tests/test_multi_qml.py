@@ -21,6 +21,26 @@ APP.setQuitOnLastWindowClosed(False)
 
 
 class MultiQmlTests(unittest.TestCase):
+    def test_first_launch_opens_light_workspace_and_welcome_action_leads_to_accounts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            manager = AccountManager(Path(tmp), services_factory=IsolatedFakeServices, auto_load=False)
+            engine, window = create_engine(manager, APP)
+            try:
+                window.resize(960, 600)
+                QTest.qWait(60)
+                self.assertFalse(window.property("glassDark"))
+                login = window.findChild(QObject, "welcomeLogin")
+                self.assertTrue(login.isVisible())
+                QTest.mouseClick(window, Qt.LeftButton, Qt.NoModifier,
+                                 login.mapToScene(QPointF(login.width() / 2, login.height() / 2)).toPoint())
+                QTest.qWait(60)
+                self.assertTrue(window.property("settingsVisible"))
+                self.assertTrue(window.findChild(QObject, "field_username").isVisible())
+            finally:
+                manager.shutdown()
+                shiboken6.delete(engine)
+                shiboken6.delete(manager)
+
     def test_switch_during_monitor_and_named_webhook_models_have_no_qml_errors(self):
         messages = []
         previous = qInstallMessageHandler(lambda kind, ctx, message: messages.append(message))
@@ -35,6 +55,7 @@ class MultiQmlTests(unittest.TestCase):
             try:
                 manager.activate('student-a')
                 first = manager.active
+                (first.root / 'live_session.json').write_text('{"display_name":"小夏"}', encoding='utf-8')
                 first.setField('autoSign', True)
                 first.setField('latitude', '30.123456')
                 first.setField('longitude', '120.654321')
@@ -43,8 +64,15 @@ class MultiQmlTests(unittest.TestCase):
                 first.selectCourse(live_course_url(first._courses[0]))
                 first.start_monitor()
                 QTest.qWait(70)
+                avatar = window.findChild(QObject, 'profileAvatar')
+                self.assertTrue(avatar.property('monitoring'))
+                self.assertEqual(window.findChild(QObject, 'profileName').property('text'), '小夏')
+                self.assertEqual(window.findChild(QObject, 'profileDetail').property('text'), 'student-a')
                 manager.activate('student-b')
                 QTest.qWait(70)
+                self.assertEqual(avatar.property('username'), 'student-b')
+                self.assertFalse(avatar.property('monitoring'))
+                self.assertEqual(window.findChild(QObject, 'profileName').property('text'), 'student-b')
                 current = engine.rootContext().contextProperty('appController')
                 self.assertIs(current, manager.active)
                 self.assertEqual(current._form['username'], 'student-b')

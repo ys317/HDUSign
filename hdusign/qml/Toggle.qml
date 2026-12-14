@@ -27,7 +27,7 @@ AbstractButton {
         Behavior on color { ColorAnimation { duration: 90 } }
         Rectangle {
             x: control.checked ? 14 : 2; y: 2; width: 14; height: 14; radius: 7
-            color: "#ffffff"
+            color: control.checked ? Theme.canvas : "#ffffff"
             Behavior on x { NumberAnimation { duration: 90 } }
         }
         border.width: control.activeFocus ? 1 : 0

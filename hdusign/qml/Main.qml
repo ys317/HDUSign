@@ -18,14 +18,19 @@ ApplicationWindow {
     onGlassDarkChanged: appearance.setDark(glassDark)
     Component.onCompleted: appearance.setDark(glassDark)
     property bool collapsed: false
+    readonly property bool welcomePage: welcome && !settingsVisible
     property bool settingsVisible: false
     property bool activityExpanded: false
     property bool followLogs: true
-    readonly property real pageMargin: main.width < 800 ? 32 : 48
-    readonly property real pageWidth: Math.min(1120, main.width - pageMargin * 2)
+    readonly property bool compact: main.height < 700
+    readonly property real pageMargin: Math.min(100, Math.max(38, main.width * 0.095))
+    readonly property real pageWidth: Math.min(920, main.width - pageMargin * 2)
     readonly property string coursePageTitle: !appController.form.live ? "电脑声音" : appController.state.courseTitle || (appController.state.selectedUrl ? "直播课堂" : "课堂监控")
     readonly property bool courseProblem: appController.state.courseLoadState === "error"
     readonly property bool showCourseNotice: appController.form.live && !appController.state.monitoring && !appController.state.scheduled && (courseProblem || appController.state.needsLogin || !appController.state.selectedUrl)
+    readonly property bool welcome: accountManager !== null && showCourseNotice && !appController.state.busy
+        && !appController.form.username && appController.state.courseLoadState === "unloaded"
+        && !appController.state.selectedUrl && appController.courses.count === 0
     readonly property string courseNoticeTitle: appController.state.busy ? appController.state.status
         : courseProblem ? "课程加载失败" : appController.state.needsLogin ? "请登录直播账号"
         : appController.state.courseLoadState === "empty" ? "今明暂无直播课程"
@@ -56,10 +61,10 @@ ApplicationWindow {
         x: 0; y: 0; width: parent.width
         height: appearance.nativeSupported ? 34 : 0
         visible: height > 0
-        color: appearance.active ? Qt.rgba(1, 1, 1, 0.04) : Theme.sidebar
-        UiText { x: 16; anchors.verticalCenter: parent.verticalCenter; text: "HDUSign"; font.pixelSize: 12; color: Theme.muted }
+        color: "transparent"
+
         MouseArea {
-            anchors.fill: parent; anchors.rightMargin: 128
+            anchors.fill: parent; anchors.leftMargin: window.welcomePage ? 6 : sidebar.width + 10; anchors.rightMargin: 128
             onPressed: window.startSystemMove()
             onDoubleClicked: window.visibility === Window.Maximized ? window.showNormal() : window.showMaximized()
         }
@@ -103,11 +108,11 @@ ApplicationWindow {
         anchors.fill: parent
         visible: appearance.active
         color: Theme.dark ? Qt.rgba(0.045, 0.055, 0.075, 0.12 + (100 - appearance.values.transparency) * 0.0068)
-                          : Qt.rgba(0.98, 0.99, 1, 0.12 + (100 - appearance.values.transparency) * 0.0068)
+                          : Qt.rgba(1, 1, 1, 0.35 + (100 - appearance.values.transparency) * 0.006)
         Rectangle {
             anchors.fill: parent
             color: Theme.dark ? Qt.rgba(0.08, 0.14, 0.23, appearance.values.tint * 0.003)
-                              : Qt.rgba(0.68, 0.8, 0.96, appearance.values.tint * 0.003)
+                              : Qt.rgba(0.86, 0.9, 0.96, appearance.values.tint * 0.003)
         }
         GlassFrame { anchors.fill: parent; cornerRadius: 0 }
     }
@@ -169,83 +174,75 @@ ApplicationWindow {
 
     Rectangle {
         id: sidebar
-        width: window.collapsed ? 56 : 240
-        anchors.top: glassTitleBar.bottom; anchors.bottom: parent.bottom; anchors.left: parent.left
+        visible: !window.welcomePage
+        width: window.collapsed ? 64 : 226
+        radius: 0
+        anchors.top: parent.top; anchors.bottom: parent.bottom; anchors.left: parent.left
         color: !appearance.active ? Theme.sidebar : Theme.dark ? Qt.rgba(0.06, 0.075, 0.1, 0.38)
-                                                               : Qt.rgba(0.95, 0.97, 1, 0.42)
-        GlassFrame { anchors.fill: parent; cornerRadius: 0 }
+                                                               : Qt.rgba(0.95, 0.95, 0.96, 0.64)
+        GlassFrame { anchors.fill: parent; cornerRadius: sidebar.radius }
         Column {
             id: navigation
-            x: 8; y: 6; width: parent.width - 16; spacing: 2
-            // Workspace identity stays separate from the sidebar control.
+            x: 12; y: 12; width: parent.width - 24; spacing: 4
             Item {
-                width: parent.width; height: window.collapsed ? 72 : 36
-                Item {
-                    id: workspaceIdentity
-                    y: window.collapsed ? 36 : 0
-                    width: window.collapsed ? parent.width : parent.width - 32; height: 36
-                    Row {
-                        x: window.collapsed ? (parent.width - 22) / 2 : 8
-                        anchors.verticalCenter: parent.verticalCenter
-                        spacing: 8
-                        Rectangle {
-                            width: 22; height: 22; radius: 4; color: Theme.selected
-                            anchors.verticalCenter: parent.verticalCenter
-                            UiText { anchors.centerIn: parent; text: appController.form.username.slice(0, 1) || "·"; font.pixelSize: 12; font.weight: Font.DemiBold; color: Theme.muted }
-                        }
-                        UiText {
-                            visible: !window.collapsed; width: Math.min(implicitWidth, workspaceIdentity.width - 24)
-                            anchors.verticalCenter: parent.verticalCenter
-                            text: appController.form.username || "登录账号"
-                            font.pixelSize: 14; font.weight: Font.DemiBold
-                            elide: Text.ElideRight
-                        }
-                    }
+                width: parent.width; height: 44
+                BrandMark {
+                    x: window.collapsed ? 4 : 8; width: 30; height: 30
+                    anchors.verticalCenter: parent.verticalCenter
+                }
+                UiText {
+                    visible: !window.collapsed; x: 45; anchors.verticalCenter: parent.verticalCenter
+                    text: "HDUSign"; font.family: timerFont; font.pixelSize: 19
+                    font.weight: Font.DemiBold; font.letterSpacing: -0.6
                 }
                 UiButton {
-                    x: window.collapsed ? (parent.width - width) / 2 : parent.width - width; y: 4
-                    width: 28; height: 28
-                    iconName: window.collapsed ? "expand" : "collapse"
-                    tooltip: window.collapsed ? "展开侧栏 (Ctrl+\\)" : "收起侧栏 (Ctrl+\\)"
-                    onClicked: window.collapsed = !window.collapsed
+                    visible: !window.collapsed; anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
+                    width: 32; height: 32; iconName: "panel"; ink: Theme.subtle
+                    tooltip: "收起侧栏"; onClicked: window.collapsed = !window.collapsed
                 }
             }
-            Item { width: 1; height: 6 }
-                UiText {
-                    visible: !window.collapsed
-                    width: parent.width; height: 26; leftPadding: 10
-                    text: "工作区"; color: Theme.subtle
-                    font.pixelSize: 12; font.weight: Font.Medium
+            Item { width: 1; height: window.compact ? 3 : 12 }
+            UiButton {
+                visible: window.collapsed; width: parent.width; height: 36; iconName: "panel"
+                tooltip: "展开侧栏"; onClicked: window.collapsed = false
             }
             UiButton {
                 objectName: "navLive"
-                width: parent.width; height: 34; text: window.collapsed ? "" : "直播"; iconName: "camera"
-                fontPixelSize: 15
-                selected: !window.settingsVisible; alignLeft: !window.collapsed
-                ink: selected ? Theme.text : Theme.muted
+                width: parent.width; height: 36; text: window.collapsed ? "" : "直播课堂"; iconName: "camera"; iconSize: 19
+                fontPixelSize: 14
+                selected: !window.settingsVisible && !appController.state.selectedUrl; alignLeft: !window.collapsed
+                ink: Theme.text; iconInk: Theme.muted
                 tooltip: window.collapsed ? "直播" : ""
                 onClicked: window.settingsVisible = false
             }
             UiButton {
-                objectName: "navSettings"
-                width: parent.width; height: 34; text: window.collapsed ? "" : "设置"; iconName: "settings"
-                fontPixelSize: 15
+                objectName: window.welcomePage ? "sidebarSettings" : "navSettings"
+                width: parent.width; height: 36; text: window.collapsed ? "" : "偏好设置"; iconName: "settings"; iconSize: 19
+                fontPixelSize: 14
                 selected: window.settingsVisible; alignLeft: !window.collapsed
-                ink: selected ? Theme.text : Theme.muted
+                ink: Theme.text; iconInk: Theme.muted
                 tooltip: window.collapsed ? "设置" : ""
                 onClicked: { window.settingsVisible = true; window.collapsed = false }
             }
             Column {
-                visible: accountManager !== null && !window.collapsed
+                visible: accountManager !== null && accountList.count > 0 && !window.collapsed
                 width: parent.width; spacing: 4
-                Row {
-                    width: parent.width; spacing: 6
-                    UiText { text: "账号任务 · 上限 5 个"; color: Theme.subtle; font.pixelSize: 11; anchors.verticalCenter: parent.verticalCenter }
-                    UiButton { text: "+"; width: 28; height: 26; tooltip: "添加账号"; onClicked: { accountManager.activate(""); window.settingsVisible = true } }
+                Item { width: 1; height: window.compact ? 2 : 10 }
+                Item {
+                    width: parent.width; height: 28
+                    UiText { x: 10; text: "账号任务  ·  " + accountList.count; color: Theme.subtle; font.pixelSize: 12; font.weight: Font.Medium; anchors.verticalCenter: parent.verticalCenter }
+                    UiButton { anchors.right: parent.right; iconName: "plus"; width: 28; height: 26; tooltip: "添加账号"; onClicked: { accountManager.activate(""); window.settingsVisible = true; settingsPage.jump(0) } }
                 }
                 ListView {
-                    objectName: "accountTaskList"
-                    width: parent.width; height: Math.min(contentHeight, 230)
+                    id: accountList; objectName: "accountTaskList"
+                    width: parent.width
+                    height: 46 * Math.min(count, Math.max(2, Math.min(5, Math.floor((sidebar.height - 478) / 46))))
+                    currentIndex: model.findIndex(row => row.active)
+                    onCurrentIndexChanged: Qt.callLater(revealAccount)
+                    onHeightChanged: Qt.callLater(revealAccount)
+                    function revealAccount() {
+                        if (currentIndex >= 0) positionViewAtIndex(currentIndex, ListView.Contain)
+                    }
                     clip: true
                     model: accountManager ? accountManager.accountRows : []
                     delegate: Item {
@@ -253,36 +250,49 @@ ApplicationWindow {
                         width: ListView.view.width; height: 46
                         Rectangle {
                             objectName: "accountRowBackground_" + modelData.username
-                            anchors.fill: parent; radius: appearance.active ? 9 : 4
+                            anchors.fill: parent; radius: 9
                             color: modelData.scheduled ? (modelData.active ? Theme.reservedSelected : Theme.reserved)
-                                                      : modelData.active ? Theme.selected : "transparent"
-                            border.width: modelData.active ? 1 : 0
+                                                      : modelData.active ? Theme.selected : taskMouse.containsMouse ? Theme.hover : "transparent"
+                            border.width: 0
                             border.color: Theme.accent
                             GlassFrame { anchors.fill: parent; cornerRadius: parent.radius; visible: appearance.active && modelData.scheduled }
                         }
-                        Column {
-                            x: 8; y: 5; width: parent.width - 42; spacing: 3
-                            UiText { width: parent.width; text: modelData.name + " · " + modelData.status; elide: Text.ElideRight; font.pixelSize: 12; lineHeight: 1.05 }
-                            UiText { width: parent.width; text: modelData.course || modelData.username; elide: Text.ElideRight; color: Theme.muted; font.pixelSize: 11; lineHeight: 1.05 }
+                        AccountAvatar {
+                            x: 9; anchors.verticalCenter: parent.verticalCenter
+                            width: 29; username: modelData.username
+                            monitoring: modelData.monitoring
+                            surround: modelData.active ? Theme.selected : taskMouse.containsMouse ? Theme.hover : Theme.sidebar
                         }
-                        MouseArea { anchors.fill: parent; onClicked: accountManager.activate(modelData.username) }
+                        Column {
+                            x: 47; anchors.verticalCenter: parent.verticalCenter
+                            width: parent.width - x - (modelData.monitoring ? 36 : 8); spacing: 3
+                            UiText { width: parent.width; text: modelData.name + " · " + modelData.status; elide: Text.ElideRight; font.pixelSize: 12; font.weight: modelData.active ? Font.Medium : Font.Normal; lineHeight: 1.05 }
+                            UiText { width: parent.width; text: modelData.course || (modelData.name === modelData.username ? "未选择课程" : modelData.username); elide: Text.ElideRight; color: modelData.monitoring ? Theme.green : Theme.muted; font.pixelSize: 11; lineHeight: 1.05 }
+                        }
+                        MouseArea {
+                            id: taskMouse
+                            anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                            onClicked: accountManager.activate(modelData.username)
+                        }
                         UiButton {
-                            anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
+                            anchors.right: parent.right; anchors.rightMargin: 6; anchors.verticalCenter: parent.verticalCenter
                             width: 30; height: 30; iconName: "stop"; tooltip: "停止此账号"
                             visible: modelData.monitoring
                             onClicked: accountManager.stopAccount(modelData.username)
                         }
                     }
-                    ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+                    ScrollBar.vertical: ScrollBar {
+                        policy: accountList.contentHeight > accountList.height ? ScrollBar.AsNeeded : ScrollBar.AlwaysOff
+                    }
                 }
-                UiButton { text: "停止全部监听"; outline: true; width: parent.width; height: 26; onClicked: accountManager.stopAll() }
+                UiButton { visible: accountList.model.some(row => row.monitoring); text: "停止全部监听"; outline: true; width: parent.width; height: 28; onClicked: accountManager.stopAll() }
             }
         }
         Item {
-            anchors.top: navigation.bottom; anchors.topMargin: 18
+            anchors.top: navigation.bottom; anchors.topMargin: window.compact ? 10 : 20
             anchors.bottom: actions.top; anchors.bottomMargin: 12
             anchors.left: parent.left; anchors.right: parent.right
-            anchors.leftMargin: 8; anchors.rightMargin: 8
+            anchors.leftMargin: 12; anchors.rightMargin: 12
             visible: !window.collapsed
             Column {
                 id: coursesPanel
@@ -297,8 +307,8 @@ ApplicationWindow {
                     id: courseList
                     objectName: "courseList"
                     width: parent.width
-                    height: Math.min(contentHeight, Math.max(100, coursesPanel.height - 40))
-                    clip: true; reuseItems: true; spacing: 2
+                    height: Math.min(contentHeight, Math.max(0, coursesPanel.height - 40))
+                    clip: true; reuseItems: true; spacing: 5
                     model: appController.courses
                     boundsBehavior: Flickable.StopAtBounds
                     ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
@@ -307,36 +317,44 @@ ApplicationWindow {
                         required property var entry
                         readonly property bool current: appController.state.selectedUrl === entry.url
                         width: courseList.width
-                        height: courseContent.implicitHeight + 12
-                        leftPadding: 10; rightPadding: 8; topPadding: 6; bottomPadding: 6
+                        height: 58
+                        padding: 0
                         enabled: !appController.state.busy || appController.state.accountMonitoring
                         hoverEnabled: true
+                        Accessible.name: entry.title + " " + entry.time
+                        ToolTip.visible: hovered
+                        ToolTip.delay: 600
+                        ToolTip.text: [entry.title, entry.fullTime, entry.summary, entry.detail].filter(Boolean).join("  ")
                         onClicked: { appController.selectCourse(entry.url); window.settingsVisible = false; documentScroll.contentY = 0 }
                         background: Rectangle {
-                            radius: 4
-                            color: courseDelegate.current ? Theme.selected : courseDelegate.hovered ? Theme.hover : "transparent"
+                            radius: 10
+                            color: courseDelegate.current && !window.settingsVisible ? Theme.selected : courseDelegate.hovered ? Theme.hover : "transparent"
+                            Behavior on color { ColorAnimation { duration: 120 } }
                         }
-                        contentItem: Column {
-                            id: courseContent
-                            spacing: 0
-                            RowLayout {
-                                width: parent.width; spacing: 8
-                                Icon {
-                                    name: "page"; width: 16; height: 16
-                                    Layout.minimumWidth: 16; Layout.maximumWidth: 16
-                                    Layout.minimumHeight: 16; Layout.maximumHeight: 16
-                                    ink: courseDelegate.current ? Theme.text : Theme.muted
-                                }
-                                UiText { Layout.fillWidth: true; Layout.minimumWidth: 0; text: courseDelegate.entry.title; elide: Text.ElideRight; font.pixelSize: 14; color: courseDelegate.current ? Theme.text : Theme.muted; font.weight: courseDelegate.current ? Font.Medium : Font.Normal }
-                                UiText { text: courseDelegate.entry.time; font.family: Theme.mono; font.pixelSize: 11; color: Theme.subtle }
+                        contentItem: Item {
+                            Icon {
+                                x: 12; width: 19; anchors.verticalCenter: parent.verticalCenter
+                                name: courseDelegate.entry.monitoring || courseDelegate.entry.active ? "wave" : courseDelegate.entry.reserved ? "clock" : "book"
+                                ink: courseDelegate.current ? Theme.text : Theme.subtle
                             }
-                            Row {
-                                x: 24; width: parent.width - 24; spacing: 6
-                                Rectangle { visible: courseDelegate.entry.active; width: 6; height: 6; radius: 3; color: Theme.green; anchors.verticalCenter: parent.verticalCenter }
+                            Column {
+                                x: 42; width: parent.width - x - 10; anchors.verticalCenter: parent.verticalCenter
+                                spacing: 4
                                 UiText {
-                                    width: parent.width - (courseDelegate.entry.active ? 12 : 0)
-                                    text: [courseDelegate.entry.monitoring ? "监听中" : courseDelegate.entry.reserved ? "已预约" : "", courseDelegate.entry.summary, courseDelegate.entry.detail].filter(function(part) { return part.length > 0 }).join(" · ")
-                                    font.pixelSize: 12; color: courseDelegate.entry.monitoring ? Theme.green : courseDelegate.entry.reserved ? Theme.amber : Theme.subtle; elide: Text.ElideRight
+                                    width: parent.width; text: courseDelegate.entry.title; elide: Text.ElideRight
+                                    color: Theme.text
+                                    font.pixelSize: 14; lineHeight: 1.2; font.weight: courseDelegate.current ? Font.Medium : Font.Normal
+                                }
+                                Row {
+                                    spacing: 7
+                                    UiText { text: courseDelegate.entry.time; font.pixelSize: 12; color: phase.color; lineHeight: 1.2; anchors.verticalCenter: parent.verticalCenter }
+                                    Rectangle { width: 2; height: 2; radius: 1; anchors.verticalCenter: parent.verticalCenter; color: phase.color }
+                                    UiText {
+                                        id: phase
+                                        text: courseDelegate.entry.monitoring ? "监听中" : courseDelegate.entry.reserved ? "已预约" : courseDelegate.entry.summary.split(" · ").slice(0, 2).reverse().join(" ")
+                                        font.pixelSize: 11; lineHeight: 1.2
+                                        color: courseDelegate.current ? Theme.muted : Theme.subtle
+                                    }
                                 }
                             }
                         }
@@ -348,69 +366,130 @@ ApplicationWindow {
         }
         Column {
             id: actions
-            anchors.bottom: parent.bottom; anchors.bottomMargin: 16
-            anchors.left: parent.left; anchors.right: parent.right; anchors.margins: window.collapsed ? 8 : 12
-            spacing: 10
+            anchors.bottom: parent.bottom; anchors.bottomMargin: 12
+            x: 12; width: parent.width - 24; spacing: 9
             UiText {
                 width: parent.width; visible: !window.collapsed && text.length > 0
                 text: appController.state.feedback; color: appController.state.feedbackError ? Theme.red : Theme.subtle
-                font.pixelSize: 12; wrapMode: Text.Wrap
+                font.pixelSize: 12; wrapMode: Text.Wrap; maximumLineCount: 3; elide: Text.ElideRight
+                leftPadding: 6
+            }
+            Rectangle { width: parent.width; height: 1; color: Theme.border }
+            UiButton {
+                id: profileButton
+                objectName: "profileButton"
+                readonly property string username: appController.form.username.trim()
+                readonly property var account: accountList.model.find(row => row.active && row.username === username)
+                readonly property string displayName: account && account.name !== username ? String(account.name).trim() : ""
+                width: parent.width; height: 56
+                tooltip: username ? "账号设置 · " + username : "账号设置"
+                onClicked: { window.settingsVisible = true; window.collapsed = false; settingsPage.jump(0) }
+                contentItem: Item {
+                    AccountAvatar {
+                        id: profileAvatar
+                        objectName: "profileAvatar"
+                        x: window.collapsed ? 0 : 6; anchors.verticalCenter: parent.verticalCenter
+                        width: 40; username: profileButton.username
+                        highlighted: profileButton.hovered || profileButton.visualFocus
+                        monitoring: appController.state.accountMonitoring || appController.state.monitoring
+                        surround: Qt.tint(Theme.sidebar, profileButton.background.color)
+                    }
+                    Column {
+                        visible: !window.collapsed; anchors.verticalCenter: parent.verticalCenter
+                        x: 57; width: Math.max(0, parent.width - x - 27); spacing: 2
+                        UiText {
+                            objectName: "profileName"
+                            width: parent.width; elide: Text.ElideRight
+                            text: profileButton.displayName || profileButton.username || "登录账号"
+                            font.family: profileButton.displayName || !profileButton.username ? Theme.body : timerFont
+                            font.weight: Font.DemiBold; font.pixelSize: 14; lineHeight: 1.15
+                        }
+                        UiText {
+                            objectName: "profileDetail"
+                            width: parent.width; elide: Text.ElideRight
+                            text: profileButton.displayName ? profileButton.username : "账号设置"
+                            color: Theme.muted; font.pixelSize: 12; lineHeight: 1.15
+                        }
+                    }
+                    Icon {
+                        name: "expand"; ink: profileButton.hovered ? Theme.text : Theme.subtle
+                        width: 18; visible: !window.collapsed; anchors.verticalCenter: parent.verticalCenter
+                        anchors.right: parent.right; anchors.rightMargin: profileButton.hovered ? 4 : 7
+                        Behavior on anchors.rightMargin { NumberAnimation { duration: 140; easing.type: Easing.OutQuad } }
+                    }
+                }
             }
         }
     }
-    Rectangle { x: sidebar.width; width: 1; height: parent.height; color: Theme.border }
+
 
     Item {
         id: main
-        anchors.left: sidebar.right; anchors.leftMargin: 1
+        anchors.left: window.welcomePage ? parent.left : sidebar.right
         anchors.right: parent.right; anchors.top: glassTitleBar.bottom; anchors.bottom: parent.bottom
         Item {
             id: topbar
-            height: 44; width: parent.width
-            RowLayout {
-                x: 12; width: parent.width - topActions.width - 36
-                anchors.verticalCenter: parent.verticalCenter; spacing: 0
-                UiButton {
-                    visible: !window.settingsVisible
-                    text: "直播"; iconName: "camera"; height: 28
-                    onClicked: documentScroll.contentY = 0
+            Row {
+                x: 24; anchors.verticalCenter: parent.verticalCenter; spacing: 10
+                visible: window.welcomePage && documentScroll.contentY <= 82
+                BrandMark { width: 28; height: 28; anchors.verticalCenter: parent.verticalCenter }
+                UiText {
+                    text: "HDUSign"; font.family: timerFont; font.pixelSize: 19; font.weight: Font.DemiBold
+                    font.letterSpacing: -0.6; anchors.verticalCenter: parent.verticalCenter
                 }
-                UiText { visible: !window.settingsVisible; text: "/"; color: Theme.subtle; width: 14; horizontalAlignment: Text.AlignHCenter; height: 28 }
-                UiButton {
-                    objectName: "pageBreadcrumb"
-                    text: window.settingsVisible ? "设置" : window.coursePageTitle
-                    iconName: window.settingsVisible ? "settings" : "page"
-                    Layout.maximumWidth: Math.max(80, parent.width - 94)
-                    tooltip: text
-                    ink: Theme.text
-                    height: 28
-                    onClicked: {
-                        if (window.settingsVisible) settingsPage.contentY = 0
-                        else documentScroll.contentY = 0
-                    }
+            }
+            height: window.compact ? 49 : 62; width: parent.width
+            Rectangle { visible: (window.settingsVisible ? settingsPage.contentY : documentScroll.contentY) > 2; anchors.bottom: parent.bottom; width: parent.width; height: 1; color: Theme.border }
+            UiButton {
+                objectName: "pageBreadcrumb"
+                visible: window.settingsVisible || documentScroll.contentY > 82
+                x: 20; anchors.verticalCenter: parent.verticalCenter
+                text: window.settingsVisible ? "设置" : window.coursePageTitle
+                contentItem: UiText {
+                    leftPadding: 10; objectName: "settingsHeading"
+                    text: window.settingsVisible ? "偏好设置" : window.coursePageTitle; font.pixelSize: 16; font.weight: Font.Medium; elide: Text.ElideRight
                 }
-                Item { Layout.fillWidth: true }
+                width: Math.min(300, topActions.x - 24); height: 36
+                onClicked: { if (window.settingsVisible) settingsPage.contentY = 0; else documentScroll.contentY = 0 }
             }
             Row {
                 id: topActions
-                anchors.right: parent.right; anchors.rightMargin: 12; anchors.verticalCenter: parent.verticalCenter
-                spacing: 2
+                UiButton {
+                    objectName: window.welcomePage ? "navSettings" : "toolbarSettings"
+                    visible: window.welcomePage; width: 34; height: 34; iconName: "settings"; iconSize: 20
+                    tooltip: "偏好设置"; onClicked: { window.settingsVisible = true; window.collapsed = false }
+                }
+                anchors.right: parent.right; anchors.rightMargin: 24; anchors.verticalCenter: parent.verticalCenter
+                spacing: 6
                 UiButton {
                     objectName: "ongoingAction"
-                    visible: appController.state.destructive && (window.settingsVisible || documentScroll.contentY > 120)
+                    visible: appController.state.destructive && (window.settingsVisible || documentScroll.contentY > 82)
                     text: appController.state.actionText; iconName: appController.state.actionIcon
-                    danger: true; height: 28; enabled: window.monitorEnabled
+                    danger: true; height: 34; enabled: window.monitorEnabled
                     onClicked: appController.toggleMonitor()
                 }
-                UiButton { objectName: "focusButton"; width: 28; height: 28; iconName: "focus"; tooltip: "聚焦页面"; onClicked: window.collapsed = !window.collapsed }
-                UiButton { objectName: "activityButton"; width: 28; height: 28; iconName: "history"; tooltip: "活动记录"; onClicked: { window.settingsVisible = false; window.activityExpanded = true; Qt.callLater(function() { documentScroll.contentY = Math.min(activityToggle.y, Math.max(0, documentScroll.contentHeight - documentScroll.height)) }) } }
+                UiButton {
+                    objectName: "savePreferences"
+                    visible: window.settingsVisible; enabled: appController.state.dirty
+                    text: enabled ? "保存设置" : "已保存"
+                    iconName: enabled ? "" : "check"; height: 34; primary: enabled
+                    tooltip: "Ctrl+S"; onClicked: appController.save()
+                }
+                UiButton {
+                    objectName: "themeButton"; width: 34; height: 34; iconSize: 21
+                    iconName: Theme.dark ? "sun" : "moon"
+                    tooltip: Theme.dark ? "切换浅色外观" : "切换深色外观"
+                    onClicked: appController.toggleTheme()
+                }
+                UiButton { objectName: "focusButton"; visible: !window.welcome; width: 34; height: 34; iconSize: 20; iconName: "focus"; tooltip: "聚焦页面"; onClicked: { window.collapsed = !window.collapsed } }
+                UiButton { objectName: "activityButton"; visible: !window.welcomePage; width: 34; height: 34; iconSize: 21; iconName: "history"; tooltip: "活动记录"; onClicked: { window.settingsVisible = false; window.activityExpanded = true; Qt.callLater(function() { documentScroll.contentY = Math.min(activityToggle.y, Math.max(0, documentScroll.contentHeight - documentScroll.height)) }) } }
                 UiButton {
                     id: moreButton
-                    width: 28; height: 28; iconName: "more"; tooltip: "更多选项"; onClicked: moreMenu.open()
+                    width: 34; height: 34; iconSize: 21; iconName: "more"; tooltip: "更多选项"; onClicked: moreMenu.open()
                     Popup {
                         id: moreMenu
                         x: moreButton.width - width; y: moreButton.height + 4; width: 200; padding: 4
-                        background: Rectangle { color: Theme.surface; radius: 4; border.width: 1; border.color: Theme.border }
+                        background: Rectangle { color: Theme.surface; radius: 14; border.width: 1; border.color: Theme.border }
                         contentItem: Column {
                             UiButton { width: parent.width; text: window.collapsed ? "退出聚焦" : "聚焦页面"; alignLeft: true; iconName: "focus"; onClicked: { moreMenu.close(); window.collapsed = !window.collapsed } }
                             UiButton { width: parent.width; text: appController.state.dark ? "切换浅色外观" : "切换深色外观"; alignLeft: true; iconName: appController.state.dark ? "sun" : "moon"; onClicked: { moreMenu.close(); appController.toggleTheme() } }
@@ -425,70 +504,125 @@ ApplicationWindow {
             objectName: "documentScroll"
             anchors.top: topbar.bottom; anchors.bottom: parent.bottom; width: parent.width
             visible: !window.settingsVisible
-            clip: true; contentWidth: width; contentHeight: document.height + 72
+            clip: true; contentWidth: width; contentHeight: document.y + document.height + 16
             boundsBehavior: Flickable.StopAtBounds
             ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
             Column {
                 id: document
                 objectName: "document"
-                x: (parent.width - width) / 2; y: 24
+                x: (parent.width - width) / 2; y: window.compact ? 10 : 22
                 width: window.pageWidth
                 spacing: 0
+                UiText {
+                    visible: window.welcomePage && appController.state.feedbackError
+                    width: parent.width; wrapMode: Text.Wrap
+                    horizontalAlignment: Text.AlignHCenter
+                    text: appController.state.feedback; color: Theme.red
+                    bottomPadding: 10
+                }
                 RowLayout {
-                    width: parent.width; spacing: 24
+                    id: courseHeading
+                    visible: !window.settingsVisible && !window.welcome
+                    width: parent.width
+                    spacing: 20
                     Column {
-                        Layout.fillWidth: true; spacing: 6
+                        Layout.fillWidth: true; Layout.minimumWidth: 0; spacing: 7
                         UiText {
                             objectName: "pageTitle"
-                            width: parent.width; text: window.coursePageTitle
-                            font.family: Theme.heading; font.pixelSize: 32; font.weight: Font.Bold
-                            lineHeight: 1.2; wrapMode: Text.Wrap
+                            width: parent.width
+                            anchors.horizontalCenter: parent.horizontalCenter
+                            text: window.coursePageTitle
+                            font.family: Theme.heading; font.pixelSize: window.compact ? 32 : 40; font.weight: Font.Bold; font.letterSpacing: -1.2
+                            lineHeight: 1.2; elide: Text.ElideRight
+                            ToolTip.text: text; ToolTip.visible: truncated && headingHover.hovered
+                            HoverHandler { id: headingHover }
                         }
                         UiText {
                             objectName: "pageSubtitle"
                             width: parent.width
                             text: !appController.form.live ? "转写电脑正在播放的课堂声音"
                                 : appController.state.courseSubtitle || (appController.state.selectedUrl ? "使用设置中的课程网址" : "课程、实时转写与签到提醒")
-                            color: Theme.muted; font.pixelSize: 13; wrapMode: Text.Wrap
+                            color: Theme.subtle; font.pixelSize: 13; elide: Text.ElideRight
                         }
                     }
                     UiButton {
                         objectName: "monitorButton"
-                        Layout.alignment: Qt.AlignTop; Layout.topMargin: 4
-                        height: 36; text: appController.state.actionText
+                        Layout.preferredHeight: 38; Layout.preferredWidth: 116
+                        text: appController.state.actionText
                         iconName: appController.state.actionIcon
                         danger: appController.state.destructive; primary: !danger
+                        ink: primary ? Theme.canvas : Theme.text
+                        iconInk: danger ? Theme.red : ink
+                        background: Rectangle {
+                            radius: height / 2
+                            color: parent.primary ? (parent.hovered ? Theme.accentHover : Theme.accent)
+                                : parent.hovered ? Theme.hover : Theme.inset
+                            border.color: parent.visualFocus ? Theme.accentInk : "transparent"
+                        }
                         enabled: window.monitorEnabled
                         tooltip: !enabled && !appController.state.busy ? "请先登录并选择课程，或在设置中切换声音来源" : ""
                         onClicked: appController.toggleMonitor()
                     }
                 }
-                Item { width: 1; height: 16 }
-                Property {
-                    objectName: "statusRow"
-                    iconName: "status"; name: "状态"
-                    Rectangle {
-                        height: 22; width: statusText.implicitWidth + 16; radius: 4; anchors.verticalCenter: parent.verticalCenter
-                        color: appController.state.statusKind === "active" ? Theme.greenFill : appController.state.statusKind === "error" ? Theme.redFill : appController.state.statusKind === "waiting" ? Theme.amberFill : Theme.inset
-                        Row {
-                            id: statusText; anchors.centerIn: parent; spacing: 6
-                            readonly property color tone: appController.state.statusKind === "active" ? Theme.green : appController.state.statusKind === "error" ? Theme.red : appController.state.statusKind === "waiting" ? Theme.amber : Theme.muted
-                            Rectangle { width: 6; height: 6; radius: 3; color: statusText.tone; anchors.verticalCenter: parent.verticalCenter }
-                            UiText { text: appController.state.status; font.pixelSize: 12; color: statusText.tone }
+                CourseHero {
+                    width: parent.width; compact: window.compact; welcome: window.welcome
+                    welcomeWidth: main.width
+                    visible: window.welcome || !window.showCourseNotice
+                    onOpenAccount: { window.collapsed = false; window.settingsVisible = true; settingsPage.jump(0) }
+                }
+                Item { width: 1; height: window.compact ? 14 : 23 }
+                UiButton {
+                    objectName: "returnToMonitor"
+                    visible: appController.state.accountMonitoring && !appController.state.monitoring
+                    text: "正在监听：" + appController.state.runningTitle + " · 点击返回"
+                    iconName: "camera"; width: parent.width; alignLeft: true
+                    onClicked: appController.selectCourse(appController.state.runningUrl)
+                }
+                Rectangle {
+                    objectName: "courseNotice"
+                    visible: window.showCourseNotice && !window.welcome
+                    width: parent.width; height: noticeBody.height + 36; radius: 16
+                    color: Theme.panel; border.color: Theme.border
+                    RowLayout {
+                        id: noticeBody
+                        x: 20; y: 18; width: parent.width - 40; spacing: 14
+                        Rectangle {
+                            width: 42; height: 42; radius: 13; color: Theme.accentFill
+                            Icon { name: "calendar"; width: 22; ink: Theme.accentInk; anchors.centerIn: parent }
+                        }
+                        Column {
+                            Layout.fillWidth: true; Layout.minimumWidth: 0; spacing: 4
+                            UiText { objectName: "courseNoticeTitle"; width: parent.width; text: window.courseNoticeTitle; font.pixelSize: 16; font.weight: Font.DemiBold; wrapMode: Text.Wrap }
+                            UiText { width: parent.width; text: window.courseNoticeHint; font.pixelSize: 13; color: window.courseProblem ? Theme.red : Theme.muted; wrapMode: Text.Wrap }
+                        }
+                        UiButton {
+                            objectName: "retryCoursesButton"
+                            visible: !appController.state.needsLogin && appController.courses.count === 0
+                            text: window.courseProblem ? "重试读取" : "刷新课程"; iconName: "refresh"; outline: true
+                            enabled: !appController.state.busy && !appController.state.closing
+                            onClicked: appController.refreshCourses()
+                        }
+                        UiButton {
+                            text: "账号设置"; primary: true
+                            onClicked: { window.settingsVisible = true; settingsPage.contentY = 0 }
                         }
                     }
                 }
-                Property {
-                    iconName: "clock"; name: appController.state.timerLabel
-                    UiText { id: timerText; text: appController.state.elapsed; anchors.verticalCenter: parent.verticalCenter; font.family: Theme.mono; font.pixelSize: 13; color: Theme.text }
+                Item { width: 1; height: 16; visible: window.showCourseNotice && !window.welcome }
+                LivePanels {
+                    visible: !window.showCourseNotice
+                    width: parent.width; compact: window.compact
                 }
-                Property {
-                    iconName: "camera"; name: "音频来源"
-                    UiText { text: appController.form.live ? "后台直播音频" : "电脑声音"; anchors.verticalCenter: parent.verticalCenter; font.pixelSize: 14; color: Theme.text }
+                Item { width: 1; height: window.compact ? 4 : 10 }
+                UiButton {
+                    objectName: "runningRobotButton"
+                    visible: accountManager !== null && appController.state.accountMonitoring
+                    text: "课程通知  ·  " + (appController.state.runningRobotName || "仅本地提醒") + (appController.state.runningRobotPending ? " · 点击选择" : "")
+                    iconName: "radar"; fontPixelSize: 12; ink: appController.state.runningRobotPending ? Theme.amber : Theme.muted
+                    opacity: 1
+                    width: parent.width; alignLeft: true; enabled: appController.state.runningRobotPending
+                    onClicked: accountManager.chooseReservationRobot(appController.form.username, appController.state.runningUrl)
                 }
-                Item { width: 1; height: 12 }
-                Rectangle { width: parent.width; height: 1; color: Theme.border }
-                Item { width: 1; height: 20 }
                 Column {
                     objectName: "reservationPanel"
                     width: parent.width; spacing: 8
@@ -514,112 +648,37 @@ ApplicationWindow {
                     Item { width: 1; height: 12 }
                 }
                 UiButton {
-                    objectName: "returnToMonitor"
-                    visible: appController.state.accountMonitoring && !appController.state.monitoring
-                    text: "正在监听：" + appController.state.runningTitle + " · 点击返回"
-                    iconName: "camera"; width: parent.width; alignLeft: true
-                    onClicked: appController.selectCourse(appController.state.runningUrl)
-                }
-                UiButton {
-                    objectName: "runningRobotButton"
-                    visible: accountManager !== null && appController.state.accountMonitoring
-                    text: "正在监听的课程机器人：" + appController.state.runningRobotName + (appController.state.runningRobotPending ? " · 点击选择" : "")
-                    width: parent.width; alignLeft: true; enabled: appController.state.runningRobotPending
-                    onClicked: accountManager.chooseReservationRobot(appController.form.username, appController.state.runningUrl)
-                }
-                Column {
-                    objectName: "courseNotice"
-                    visible: window.showCourseNotice
-                    width: parent.width; spacing: 8
-                    UiText { objectName: "courseNoticeTitle"; text: window.courseNoticeTitle; font.pixelSize: 18; font.weight: Font.DemiBold }
-                    UiText { width: parent.width; text: window.courseNoticeHint; color: window.courseProblem ? Theme.red : Theme.muted; wrapMode: Text.Wrap }
-                    Row {
-                        spacing: 8
-                        UiButton {
-                            objectName: "retryCoursesButton"
-                            visible: !appController.state.needsLogin && appController.courses.count === 0
-                            text: window.courseProblem ? "重试读取" : "刷新课程"; iconName: "refresh"; outline: true
-                            enabled: !appController.state.busy && !appController.state.closing
-                            onClicked: appController.refreshCourses()
-                        }
-                        UiButton {
-                            text: "账号与课程设置"; iconName: "settings"
-                            onClicked: { window.settingsVisible = true; settingsPage.contentY = 0 }
-                        }
-                    }
-                    Item { width: 1; height: 16 }
-                }
-                UiText { text: "实时转写"; font.family: Theme.heading; font.pixelSize: 20; font.weight: Font.DemiBold; lineHeight: 1.3 }
-                Item { width: 1; height: 10 }
-                Item {
-                    objectName: "quoteBlock"
-                    visible: !window.showCourseNotice || appController.state.transcriptFinal
-                    width: parent.width; height: Math.max(28, transcript.contentHeight) + 8
-                    Rectangle { width: 3; height: parent.height; color: Theme.text; radius: 0 }
-                    TextEdit {
-                        id: transcript
-                        objectName: "transcript"
-                        x: 17; y: 4; width: parent.width - 17; height: contentHeight
-                        // Escape ASR text before applying paragraph spacing; it
-                        // remains selectable and never interprets spoken markup.
-                        text: "<p style='line-height:160%; margin:0;'>" + appController.state.transcript.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/\n/g, "<br>") + "</p>"
-                        textFormat: TextEdit.RichText
-                        color: appController.state.transcriptFinal ? Theme.text : Theme.muted
-                        font.family: Theme.body; font.pixelSize: 17
-                        renderType: Text.QtRendering
-                        readOnly: true; selectByMouse: true; wrapMode: TextEdit.Wrap
-                        selectionColor: Theme.accentFill; selectedTextColor: Theme.text
-                    }
-                }
-                UiText { visible: (!window.showCourseNotice || appController.state.transcriptFinal) && text.length > 0; width: parent.width - 17; x: 17; topPadding: 8; text: appController.state.transcriptHint; color: Theme.muted; font.pixelSize: 13; wrapMode: Text.Wrap }
-                UiText { visible: window.showCourseNotice && !appController.state.transcriptFinal; width: parent.width; text: "开始监控后，课堂内容将实时显示在这里。"; color: Theme.muted; font.pixelSize: 14; wrapMode: Text.Wrap }
-                Item { width: 1; height: 24 }
-                Rectangle {
-                    id: codeCard
-                    objectName: "codeCard"
-                    readonly property bool hasCode: appController.state.code.length === 4
-                    width: parent.width; height: 64; radius: 4
-                    color: hasCode ? Theme.callout : Theme.inset
-                    Row {
-                        anchors.left: parent.left; anchors.leftMargin: 16; anchors.verticalCenter: parent.verticalCenter
-                        spacing: 12
-                        Icon { name: "key"; width: 18; ink: codeCard.hasCode ? Theme.calloutInk : Theme.muted; anchors.verticalCenter: parent.verticalCenter }
-                        UiText { text: "签到码"; color: codeCard.hasCode ? Theme.calloutInk : Theme.muted; font.pixelSize: 14; anchors.verticalCenter: parent.verticalCenter }
-                        UiText {
-                            objectName: "codeValue"
-                            text: codeCard.hasCode ? appController.state.code : "等待识别"
-                            font.family: codeCard.hasCode ? Theme.mono : Theme.body
-                            font.pixelSize: codeCard.hasCode ? 28 : 14
-                            font.letterSpacing: codeCard.hasCode ? 3 : 0
-                            font.weight: codeCard.hasCode ? Font.DemiBold : Font.Normal
-                            color: codeCard.hasCode ? Theme.text : Theme.muted
-                            anchors.verticalCenter: parent.verticalCenter
-                        }
-                    }
-                    UiButton {
-                        objectName: "copyButton"
-                        anchors.right: parent.right; anchors.rightMargin: 16; anchors.verticalCenter: parent.verticalCenter
-                        text: appController.state.copied ? "已复制" : "复制"; iconName: appController.state.copied ? "check" : "copy"
-                        ink: codeCard.hasCode ? Theme.calloutInk : Theme.muted
-                        enabled: appController.state.code.length === 4; onClicked: appController.copyCode()
-                    }
-                }
-                Item { width: 1; height: 28 }
-                UiButton {
                     id: activityToggle
+                    visible: !window.welcome
                     objectName: "activityToggle"
-                    width: parent.width; height: 34; alignLeft: true
+                    width: parent.width; height: window.compact ? 44 : 56; alignLeft: true
+                    tooltip: window.activityExpanded ? "收起活动记录" : "展开活动记录"
                     onClicked: window.activityExpanded = !window.activityExpanded
-                    contentItem: Row {
-                        leftPadding: 6; spacing: 8
-                        Icon { name: "triangle"; width: 12; ink: Theme.text; rotation: window.activityExpanded ? 90 : 0; anchors.verticalCenter: parent.verticalCenter; Behavior on rotation { NumberAnimation { duration: 100 } } }
-                        UiText { text: "活动记录"; color: Theme.text; font.pixelSize: 15; font.weight: Font.Medium; anchors.verticalCenter: parent.verticalCenter }
-                        UiText { visible: appController.activity.count > 0; text: appController.activity.count + " 条"; color: Theme.subtle; font.pixelSize: 12; anchors.verticalCenter: parent.verticalCenter }
+                    background: Rectangle {
+                        radius: 10; border.color: activityToggle.visualFocus ? Theme.accentInk : "transparent"
+                        color: activityToggle.hovered ? Theme.hover : "transparent"
+                    }
+                    contentItem: RowLayout {
+                        spacing: 10
+                        Icon { name: "history"; ink: Theme.muted; Layout.preferredWidth: 19; Layout.preferredHeight: 19 }
+                        UiText { text: "活动记录"; font.pixelSize: 13; color: Theme.muted }
+                        Rectangle {
+                            visible: appController.activity.count > 0
+                            radius: 10; width: 23; height: 20; color: Theme.inset
+                            UiText { anchors.centerIn: parent; text: appController.activity.count; font.pixelSize: 12; color: Theme.muted }
+                        }
+                        Item { Layout.fillWidth: true }
+
+                        Icon {
+                            name: "chevron"; ink: Theme.muted; Layout.preferredWidth: 17; Layout.preferredHeight: 17
+                            rotation: window.activityExpanded ? 180 : 0
+                            Behavior on rotation { NumberAnimation { duration: 130 } }
+                        }
                     }
                 }
                 Loader {
                     id: activityContent
-                    active: window.activityExpanded
+                    active: window.activityExpanded && activityToggle.visible
                     width: parent.width
                     sourceComponent: Column {
                     width: parent.width; spacing: 12
@@ -634,7 +693,7 @@ ApplicationWindow {
                         ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
                         delegate: Rectangle {
                             required property var entry
-                            width: activityList.width; height: activityBody.height + 20; radius: 4
+                            width: activityList.width; height: activityBody.height + 20; radius: 12
                             color: "transparent"; border.width: 1; border.color: Theme.border
                             Column {
                                 id: activityBody; x: 12; y: 10; width: parent.width - 24; spacing: 6
@@ -662,7 +721,7 @@ ApplicationWindow {
                                     Behavior on color { ColorAnimation { duration: 90 } }
                                     Rectangle {
                                         x: followToggle.checked ? 14 : 2; y: 2; width: 14; height: 14; radius: 7
-                                        color: "#ffffff"
+                                        color: followToggle.checked ? Theme.canvas : "#ffffff"
                                         Behavior on x { NumberAnimation { duration: 90 } }
                                     }
                                 }

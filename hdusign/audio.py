@@ -13,20 +13,35 @@ from typing import Iterator, List, Optional, Tuple
 
 import numpy as np
 
+from hdusign.runtime import ASR_FILES, ASR_FOLDER
+
 SAMPLE_RATE = 16000
+DEFAULT_CHUNK_SECONDS = 0.08
 
 
 class StreamingASR:
     def __init__(self, model_dir: str, num_threads: int = 1, provider: str = "cpu",
                  hotwords: Optional[List[str]] = None, hotwords_score: float = 1.5,
                  decoding_method: Optional[str] = None):
-        import sherpa_onnx
-
         d = Path(model_dir)
+        files = {}
+        for key, pattern in (("tokens", "tokens.txt"), ("encoder", "encoder*.onnx"),
+                             ("decoder", "decoder*.onnx"), ("joiner", "joiner*.onnx")):
+            candidates = sorted(p for p in d.glob(pattern) if p.is_file())
+            if not candidates:
+                raise FileNotFoundError(f"语音模型不完整，缺少 {pattern}，请检查模型目录 {d}")
+            files[key] = str(candidates[0])
+        if num_threads < 1:
+            raise ValueError("语音识别线程数必须大于零")
         if isinstance(hotwords, str):
             hotwords = [hotwords]
         hotwords = [str(h).strip() for h in (hotwords or []) if h is not None and str(h).strip()]
         options = {"decoding_method": decoding_method or "greedy_search"}
+        # Skip the recognizer's extra model probe only for the shipped bundle.
+        if d.name == ASR_FOLDER and {Path(value).name for value in files.values()} == set(ASR_FILES):
+            options["model_type"] = "zipformer2"
+        import sherpa_onnx
+
         hotwords_file: Optional[Path] = None
         if hotwords:
             # Contextual biasing needs beam search; phrases are spelt one token per
@@ -40,17 +55,16 @@ class StreamingASR:
                            modeling_unit="cjkchar", decoding_method="modified_beam_search")
         try:
             self._rec = sherpa_onnx.OnlineRecognizer.from_transducer(
-                tokens=str(next(d.glob("tokens.txt"))),
-                encoder=str(next(d.glob("encoder*.onnx"))),
-                decoder=str(next(d.glob("decoder*.onnx"))),
-                joiner=str(next(d.glob("joiner*.onnx"))),
+                **files,
                 num_threads=num_threads,
                 sample_rate=SAMPLE_RATE,
                 feature_dim=80,
                 enable_endpoint_detection=True,
                 rule1_min_trailing_silence=2.4,
-                rule2_min_trailing_silence=1.2,
-                rule3_min_utterance_length=300,
+                # Lecturers can speak for minutes without a long pause.
+                # Prefer natural pauses and bound the amount of uncommitted text.
+                rule2_min_trailing_silence=0.8,
+                rule3_min_utterance_length=20,
                 provider=provider,
                 **options,
             )
@@ -64,20 +78,26 @@ class StreamingASR:
 
     def accept(self, samples: np.ndarray) -> Tuple[List[str], str]:
         """Feed one chunk. Returns (finalized sentences since last call, live partial)."""
-        self._has_audio = self._has_audio or bool(len(samples))
-        self._stream.accept_waveform(SAMPLE_RATE, samples.astype(np.float32).tolist())
+        samples = np.asarray(samples, dtype=np.float32)
+        if samples.ndim != 1:
+            raise ValueError("语音识别输入必须为单声道音频")
+        if not samples.size:
+            return [], self._partial
+        self._has_audio = True
+        self._stream.accept_waveform(SAMPLE_RATE, samples.tolist())
+        finals = []
         while self._rec.is_ready(self._stream):
             self._rec.decode_stream(self._stream)
             self.revision += 1
-
-        finals: List[str] = []
-        partial = self._rec.get_result(self._stream)
-        if self._rec.is_endpoint(self._stream):
-            if partial.strip():
-                finals.append(partial.strip())
-            self._rec.reset(self._stream)
-            partial = ""
-        return finals, partial.strip()
+            # A large input block can cross an endpoint. Check every decoder
+            # step, but never fetch the same hypothesis on buffering calls.
+            self._partial = self._rec.get_result(self._stream).strip()
+            if self._rec.is_endpoint(self._stream):
+                if self._partial:
+                    finals.append(self._partial)
+                self._rec.reset(self._stream)
+                self._partial = ""
+        return finals, self._partial
 
     def flush(self) -> List[str]:
         """Finish decoding buffered audio before committing the final utterance."""
@@ -96,6 +116,7 @@ class StreamingASR:
     def restart(self) -> None:
         """Start a fresh stream so one loaded model can serve several recordings."""
         self._stream = self._rec.create_stream()
+        self._partial = ""
         self._has_audio = False
         self.revision = 0
 
@@ -153,12 +174,24 @@ class StreamingResampler:
         if end <= self._output:
             return np.empty(0, dtype=np.float32)
 
-        positions = np.arange(self._output, end, dtype=np.int64) * self._down
-        centers, phases = np.divmod(positions, self._up)
-        starts = centers - self._radius - self._origin
         windows = np.lib.stride_tricks.sliding_window_view(
             self._buffer, 2 * self._radius + 1)
-        result = np.einsum("ij,ij->i", windows[starts], self._weights[phases])
+        if self._up == 1:
+            # 48 kHz loopback needs only one phase. Keep a strided view instead
+            # of materializing two full (output frames x filter taps) arrays.
+            start = self._output * self._down - self._radius - self._origin
+            frames = windows[start:start + (end - self._output) * self._down:self._down]
+            result = np.einsum("ij,j->i", frames, self._weights[0])
+        else:
+            # Limit scratch space even when replaying a complete recording.
+            result = np.empty(end - self._output, dtype=np.float32)
+            for offset in range(0, len(result), 512):
+                part = result[offset:offset + 512]
+                first = self._output + offset
+                positions = np.arange(first, first + len(part), dtype=np.int64) * self._down
+                centers, phases = np.divmod(positions, self._up)
+                starts = centers - self._radius - self._origin
+                np.einsum("ij,ij->i", windows[starts], self._weights[phases], out=part)
         self._output = end
         keep_from = end * self._down // self._up - self._radius
         discard = max(0, keep_from - self._origin)
@@ -182,7 +215,9 @@ class LoopbackSource:
 
     RECORD_RATE = 48000
 
-    def __init__(self, name_hint: Optional[str] = None, chunk_seconds: float = 0.25):
+    def __init__(self, name_hint: Optional[str] = None, chunk_seconds: float = DEFAULT_CHUNK_SECONDS):
+        if not 0.01 <= chunk_seconds <= 2.0:
+            raise ValueError("采集音频块时长应在 0.01 至 2 秒之间")
         import soundcard as sc
 
         # soundcard 在导入时会 simplefilter('always', SoundcardRuntimeWarning) 顶掉
@@ -204,7 +239,9 @@ class LoopbackSource:
         """Capture in a dedicated thread so ASR decode time never stalls the
         recorder (stalls cause WASAPI buffer gaps / 'data discontinuity').
         If ASR falls behind, oldest chunks are dropped to keep latency bounded."""
-        buf: "queue.Queue[np.ndarray]" = queue.Queue(maxsize=40)  # ~10s @0.25s
+        buf: queue.Queue[tuple[int, np.ndarray]] = queue.Queue(maxsize=40)
+        self.discontinuities = 0
+        expected = 0
         shutdown = threading.Event()
         finished = threading.Event()
         errors: queue.Queue[Exception] = queue.Queue(maxsize=1)
@@ -218,6 +255,7 @@ class LoopbackSource:
         def _worker():
             try:
                 resampler = StreamingResampler(self.RECORD_RATE)
+                sequence = 0
                 with self._mic.recorder(samplerate=self.RECORD_RATE, channels=1) as rec:
                     while not stopping():
                         block = rec.record(numframes=self.chunk_frames)
@@ -228,13 +266,14 @@ class LoopbackSource:
                         if not len(data):
                             continue
                         try:
-                            buf.put_nowait(data)
+                            buf.put_nowait((sequence, data))
                         except queue.Full:
                             try:
                                 buf.get_nowait()
                             except queue.Empty:
                                 pass
-                            buf.put_nowait(data)
+                            buf.put_nowait((sequence, data))
+                        sequence += 1
             except Exception as exc:
                 errors.put_nowait(exc)
             finally:
@@ -251,10 +290,13 @@ class LoopbackSource:
                     if buf.empty():
                         break
                 try:
-                    data = buf.get(timeout=0.1)
+                    sequence, data = buf.get(timeout=0.1)
                 except queue.Empty:
                     continue
                 if not stopping():
+                    if sequence != expected:
+                        self.discontinuities += 1
+                    expected = sequence + 1
                     yield data
         finally:
             shutdown.set()
@@ -266,7 +308,9 @@ class LoopbackSource:
 class WavFileSource:
     """Feed a WAV file through the same pipeline (for offline testing / replay)."""
 
-    def __init__(self, path: str, chunk_seconds: float = 0.25, realtime: bool = False):
+    def __init__(self, path: str, chunk_seconds: float = DEFAULT_CHUNK_SECONDS, realtime: bool = False):
+        if not math.isfinite(chunk_seconds) or chunk_seconds <= 0:
+            raise ValueError("回放音频块时长必须为正数")
         self.path = path
         self.chunk_seconds = chunk_seconds
         self.realtime = realtime
@@ -277,6 +321,9 @@ class WavFileSource:
             nch = wf.getnchannels()
             width = wf.getsampwidth()
             frames_per_chunk = int(src_rate * self.chunk_seconds)
+            if frames_per_chunk < 1:
+                raise ValueError("回放音频块时长不足一个采样点")
+            deadline = time.monotonic()
             resampler = StreamingResampler(src_rate)
             while True:
                 raw = wf.readframes(frames_per_chunk)
@@ -294,10 +341,12 @@ class WavFileSource:
                 if not len(out):
                     continue
                 if self.realtime:
-                    time.sleep(len(out) / SAMPLE_RATE)
+                    deadline += len(out) / SAMPLE_RATE
+                    time.sleep(max(0.0, deadline - time.monotonic()))
                 yield out
             tail = resampler.flush()
             if len(tail):
                 if self.realtime:
-                    time.sleep(len(tail) / SAMPLE_RATE)
+                    deadline += len(tail) / SAMPLE_RATE
+                    time.sleep(max(0.0, deadline - time.monotonic()))
                 yield tail

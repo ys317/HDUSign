@@ -1,6 +1,6 @@
 """Maintain the application icon and lossless desktop screenshots.
 
-The screenshots command uses isolated demo data, without login, audio or webhooks.
+Screenshots use isolated demo data and a local waveform fixture, without live services.
 """
 from __future__ import annotations
 
@@ -27,12 +27,13 @@ def screenshots(args):
     from PySide6.QtTest import QTest
     from PySide6.QtCore import qInstallMessageHandler
     import shiboken6
-    from hdusign.demo import DemoController, prepare_demo
+    from hdusign.demo import DemoController, prepare_demo, prepare_demo_fonts
     from hdusign.qt_app import create_engine
 
     messages = []
     qInstallMessageHandler(lambda kind, context, message: messages.append(message))
     app = QGuiApplication([])
+    prepare_demo_fonts(app)
     app.setQuitOnLastWindowClosed(False)
     with tempfile.TemporaryDirectory(prefix="hdusign-demo-") as temporary:
         root = Path(temporary)
@@ -44,6 +45,16 @@ def screenshots(args):
             app.setQuitOnLastWindowClosed(True)
             app.exec()
         else:
+            from hdusign.audio import WavFileSource
+            from hdusign.meter import Envelope
+
+            envelope = Envelope(lambda levels: setattr(controller.services, "levels", levels))
+            source = WavFileSource(str(ROOT / "tests/fixtures/signin.wav"))
+            for index, chunk in enumerate(source.chunks()):
+                envelope(chunk)
+                if index >= 62:
+                    break
+            controller.consume(["[ASR 10:00:01] 同学们，今天继续学习上一节的内容。"])
             controller.populate_monitor()
             controller._clock.stop()
             controller._publish(elapsed="00:02:18")

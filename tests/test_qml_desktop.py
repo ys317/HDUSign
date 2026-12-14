@@ -60,14 +60,41 @@ class QmlDesktopTests(unittest.TestCase):
 
     def item(self, name):
         item = self.window.findChild(QObject, name)
+        if item is None:
+            # Repeater delegates belong to the visual tree, not necessarily
+            # the QObject parent tree searched by findChild.
+            pending = [self.window.contentItem()]
+            while pending:
+                node = pending.pop()
+                if node.objectName() == name:
+                    item = node
+                    break
+                pending.extend(node.childItems())
         self.assertIsNotNone(item, name)
         return item
 
     def click(self, name):
+        # Complete the layout pass after a resize or model update before hit testing.
+        QTest.qWait(32)
         item = self.item(name)
         pos = item.mapToScene(QPointF(item.width() / 2, item.height() / 2)).toPoint()
         QTest.mouseClick(self.window, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, pos)
         QTest.qWait(50)
+
+    def test_profile_avatar_stays_accessible_in_collapsed_sidebar(self):
+        avatar = self.item('profileAvatar')
+        self.assertEqual(self.item('profileName').property('text'), self.c._form['username'])
+        self.assertFalse(avatar.property('monitoring'))
+        self.c.populate_monitor()
+        self.click('focusButton')
+        self.assertTrue(avatar.property('monitoring'))
+        self.assertTrue(avatar.isVisible())
+        self.assertFalse(self.item('profileName').isVisible())
+        self.assertLessEqual(avatar.x() + avatar.width(), self.item('profileButton').width())
+        self.click('profileButton')
+        self.assertFalse(self.window.property('collapsed'))
+        self.assertTrue(self.window.property('settingsVisible'))
+        self.assertTrue(self.item('field_username').isVisible())
 
     def test_quote_is_content_height_and_clamps_document_width(self):
         self.c.populate_monitor()
@@ -89,6 +116,113 @@ class QmlDesktopTests(unittest.TestCase):
                 self.assertGreater(self.item('document').width(), 760)
             card, button = self.item('codeCard'), self.item('copyButton')
             self.assertLess(button.mapToItem(card, QPointF(button.width(), 0)).x(), card.width())
+
+    def test_long_preview_shows_latest_words_and_final_is_plain_text(self):
+        self.c.populate_monitor()
+        preview = '课堂实时转写' * 100 + '<最新内容>'
+        self.c.consume(['…识别中: ' + preview])
+        QTest.qWait(30)
+        quote, transcript = self.item('quoteBlock'), self.item('transcript')
+        self.assertLess(transcript.y(), 0)
+        self.assertAlmostEqual(transcript.y() + transcript.height(), quote.height() - 4)
+        self.assertEqual(self.item('transcriptPhase').property('text'), '识别中')
+        self.c.consume(['[ASR 01:00:00] ' + preview])
+        QTest.qWait(30)
+        self.assertEqual(transcript.property('text'), preview)
+        self.assertEqual(self.item('transcriptPhase').property('text'), '已定稿')
+        self.assertAlmostEqual(transcript.y(), 4)
+        self.click('themeButton')
+        self.assertFalse(self.window.property('glassDark'))
+
+    def test_notes_are_the_only_classroom_even_with_legacy_sound_preference(self):
+        import yaml
+        legacy = self.root / "legacy"
+        legacy.mkdir()
+        prepare_demo(legacy)
+        config = legacy / "config.yaml"
+        data = yaml.safe_load(config.read_text(encoding="utf-8"))
+        data["ui"]["classroom_view"] = "sound"
+        config.write_text(yaml.safe_dump(data, allow_unicode=True), encoding="utf-8")
+        controller = DemoController(legacy)
+        controller._clock.stop()
+        engine, window = create_engine(controller, APP)
+        try:
+            QTest.qWait(80)
+            self.assertTrue(window.findChild(QObject, "courseList").isVisible())
+            self.assertTrue(window.findChild(QObject, "speechPanel").isVisible())
+            self.assertTrue(window.findChild(QObject, "audioTrace").width() < 220)
+            pending = [window.contentItem()]
+            while pending:
+                node = pending.pop()
+                self.assertNotIn(node.objectName(), ("soundView", "notesView", "showLibrary"))
+                pending.extend(node.childItems())
+        finally:
+            controller.shutdown()
+            shiboken6.delete(engine)
+            shiboken6.delete(controller)
+
+    def test_notes_context_and_navigation_during_listening(self):
+        self.c.populate_monitor()
+        self.assertTrue(self.item("courseList").isVisible())
+        self.c.consume(["[ASR 10:00:01] 第一段", "…识别中: 第", "…识别中: 第二"])
+        self.assertTrue(self.item("previousTranscript").isVisible())
+        self.assertEqual(self.item("previousTranscript").property("text"), "第一段")
+        self.c.consume(["[ASR 10:00:02] 第二段", "[ASR 10:00:03] 第三段"])
+        self.assertEqual(self.item("previousTranscript").property("text"), "第二段")
+        self.click("navSettings")
+        self.click("navLive")
+        button = self.item("monitorButton")
+        self.assertTrue(button.isVisible())
+        self.assertTrue(self.window.contentItem().boundingRect().contains(button.mapRectToScene(button.boundingRect())))
+        self.c.selectCourse(self.c.course_model.items[1]["url"])
+        self.assertEqual(self.item("previousTranscript").property("text"), "")
+
+    def test_audio_trace_clears_when_switching_away_from_monitor(self):
+        self.c.services.levels = bytes([91]) * 160
+        self.c.populate_monitor()
+        QTest.qWait(120)
+        trace = self.item("audioTrace")
+        self.assertEqual(trace.property("levels"), self.c.services.levels.hex())
+        self.c._publish(monitoring=False)
+        QTest.qWait(70)
+        self.assertEqual(trace.property("levels"), "")
+
+    def test_live_panels_and_time_track_fit_compact_window(self):
+        self.window.resize(960, 600)
+        self.c.populate_monitor()
+        QTest.qWait(60)
+        hero = self.item('statusRow')
+        self.assertTrue(hero.property('timed'))
+        self.assertAlmostEqual(hero.property('progress'), 600 / 2700, delta=.01)
+        self.assertEqual(self.item('courseTimer').property('text'), '00:02:18')
+        speech, code = self.item('speechPanel'), self.item('codeCard')
+        self.assertAlmostEqual(speech.width(), hero.width())
+        self.assertAlmostEqual(code.width(), speech.width())
+        self.assertLessEqual(speech.y() + speech.height(), code.y())
+        self.assertLess(self.item('activityToggle').mapToScene(QPointF(0, 46)).y(), 600)
+        before = self.item('transcript').height()
+        for _ in range(8):
+            self.click('fontLarger')
+        self.assertFalse(self.item('fontLarger').isEnabled())
+        self.assertGreater(self.item('transcript').height(), before)
+        self.click('fontSmaller')
+        self.assertTrue(self.item('fontLarger').isEnabled())
+        self.click('copyTranscript')
+        self.assertEqual(APP.clipboard().text(), self.c.state.value('transcript'))
+        self.c.selectCourse(self.c.course_model.items[1]['url'])
+        self.assertEqual(hero.property('progress'), 0)
+        self.assertFalse(self.item('copyTranscript').isEnabled())
+
+    def test_settings_section_bar_stays_accessible_after_jump(self):
+        self.click('navSettings')
+        settings = self.item('settingsPage')
+        self.click('jumpSection3')
+        self.assertTrue(self.item('jumpSection3').property('selected'))
+        self.assertGreater(settings.property('contentY'), 300)
+        self.click('jumpSection6')
+        self.assertTrue(self.item('jumpSection6').property('selected'))
+        self.click('jumpSection0')
+        self.assertAlmostEqual(settings.property('contentY'), 0)
 
     def test_theme_copy_focus_and_activity_toggle_receive_mouse_input(self):
         self.c.populate_monitor()
@@ -215,7 +349,10 @@ class QmlDesktopTests(unittest.TestCase):
             self.assertLess(self.item('courseList').property('contentHeight'), 100)
             button = self.item('monitorButton')
             title = self.item('pageTitle')
-            self.assertLess(title.mapToScene(QPointF(title.width(), 0)).x(), button.mapToScene(QPointF()).x())
+            title_rect = title.mapRectToScene(title.boundingRect())
+            button_rect = button.mapRectToScene(button.boundingRect())
+            self.assertFalse(title_rect.intersects(button_rect))
+            self.assertTrue(button.isVisible())
             self.assertLessEqual(button.mapToScene(QPointF(button.width(), 0)).x(), self.window.width() - 24)
 
     def test_empty_courses_and_failed_load_show_distinct_recoverable_states(self):
