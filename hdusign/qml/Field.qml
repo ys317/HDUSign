@@ -16,7 +16,7 @@ Column {
         id: input
         objectName: "field_" + field.fieldKey
         width: parent.width
-        height: 32
+        height: 36
         text: appController.form[field.fieldKey] ?? ""
         echoMode: field.secret && !field.revealed ? TextInput.Password : TextInput.Normal
         passwordCharacter: "•"
@@ -32,8 +32,8 @@ Column {
         onTextEdited: appController.setField(field.fieldKey, text)
         onAccepted: if (field.fieldKey === "password") appController.login(false)
         background: Rectangle {
-            radius: 4
-            color: Theme.inset
+            radius: 7
+            color: Theme.surface
             border.width: 1
             border.color: appController.state.errorField === field.fieldKey ? Theme.red : input.activeFocus ? Theme.accent : Theme.outline
         }

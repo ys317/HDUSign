@@ -24,22 +24,26 @@
 
 ## 界面截图
 
-![HDUSign 深色界面](assets/screenshots/dark.png)
+![HDUSign 浅色课堂界面](assets/screenshots/light.png)
 
 <details>
-<summary>浅色界面</summary>
+<summary>深色界面</summary>
 
-![HDUSign 浅色界面](assets/screenshots/light.png)
+![HDUSign 深色课堂界面](assets/screenshots/dark.png)
 
 </details>
 
-*截图为 v2.0 演示界面，账号与课堂内容均为演示数据；当前源码增加了多账号和预约入口。*
+*截图使用当前源码和离线演示数据。新账号默认使用浅色外观，已有账号保留保存的主题。*
+
+课堂采用笔记布局。左侧栏可切换课程和账号，正文同时展示上一句和当前转写。计时旁的小波形显示近期音量，进度条按课表起止时间更新。
+
+转写区的小 A 和大 A 可调节字号，旁边的复制按钮复制当前整段文字。签到码旁有单独的复制按钮。设置页顶部可快速跳转到账号、声音、签到、识别、诊断、通知和外观。
 
 ## 快速开始
 
 支持 **Windows 10 / 11 x64** 与 **Linux x64**（Ubuntu 22.04+ 等主流桌面发行版），使用 CPU 即可运行。
 
-**[下载便携版](https://github.com/ys317/EchoSign/releases/latest)**。v2.4.1 新增 Linux x64 便携版支持，延续连堂课、多账号、多门预约与自动签到功能，详见[更新说明](docs/releases/v2.4.1.md)。
+**[下载便携版](https://github.com/ys317/HDUSign/releases/latest)**。v2.4.2 更新了课堂笔记界面、实时转写和账号状态显示，详见[更新说明](docs/releases/v2.4.2.md)。
 
 1. **解压并打开**：
    - **Windows**：完整解压 `HDUSign-*-win64.zip`，双击其中的 `HDUSign.exe`。请保留同目录下的 `_internal/` 和 `models/`。

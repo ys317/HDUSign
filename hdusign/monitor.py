@@ -17,7 +17,7 @@ import yaml
 
 from hdusign.alert import Alerter
 from hdusign.attendance import make_auto_signer
-from hdusign.audio import SAMPLE_RATE, LoopbackSource, StreamingASR, WavFileSource
+from hdusign.audio import DEFAULT_CHUNK_SECONDS, SAMPLE_RATE, LoopbackSource, StreamingASR, WavFileSource
 from hdusign.rules import RuleMatcher, SignInWatcher, build_matchers, extract_codes
 
 
@@ -39,8 +39,8 @@ def cmd_devices() -> None:
 def make_engine(cfg: dict) -> StreamingASR:
     a = cfg.get("asr", {})
     from pathlib import Path
-    from hdusign.runtime import application_root, data_root
-    model = a.get("model_dir", "models/sherpa-onnx-streaming-zipformer-zh-14M")
+    from hdusign.runtime import ASR_FOLDER, application_root, data_root
+    model = a.get("model_dir") or f"models/{ASR_FOLDER}"
     if data_root() != application_root() and not Path(model).is_absolute():
         model = str(application_root() / model)
     return StreamingASR(model,
@@ -121,8 +121,10 @@ class AudioClock:
 def run_pipeline(chunks, asr, matchers, alerter, watcher: SignInWatcher | None = None,
                  show_partial: bool = True, stop=None, clock: AudioClock | None = None,
                  diagnostics=None) -> None:
-    t0 = time.time()
+    t0 = time.monotonic()
     audio_time = 0.0
+    previous_partial = ""
+    cue = False
     partial_matchers = [m for m in matchers if isinstance(m, RuleMatcher)]
 
     def handle(text: str):
@@ -132,16 +134,19 @@ def run_pipeline(chunks, asr, matchers, alerter, watcher: SignInWatcher | None =
         if diagnostics is not None:
             diagnostics.final(text)
         print(f"\r[ASR {stamp}] {text}          ")
-        hits = [h for m in matchers if (h := m.match(text))]
+        hits = []
+        for matcher in matchers:
+            hit = matcher.match(text)
+            if hit:
+                hits.append(hit)
+                if hit[0] == "high":
+                    break  # a semantic embedding cannot outrank a strong match
         if stop is not None and stop.is_set():
             return
-        if hits and watcher:
+        if hits:
             level, reason = max(hits, key=lambda h: {"high": 2, "medium": 1}.get(h[0], 0))
-            if alerter.notify(text, level, reason):
+            if alerter.notify(text, level, reason) and watcher:
                 watcher.trigger(text, reason)
-        elif hits:
-            level, reason = max(hits, key=lambda h: {"high": 2, "medium": 1}.get(h[0], 0))
-            alerter.notify(text, level, reason)
         if watcher:
             for code, src in watcher.feed(text, final=True):
                 watcher.on_code(code, src)
@@ -159,30 +164,38 @@ def run_pipeline(chunks, asr, matchers, alerter, watcher: SignInWatcher | None =
             break
         for text in finals:
             handle(text)
+        changed = partial != previous_partial or bool(finals)
         if watcher and (stop is None or not stop.is_set()):
-            cue = any((hit := matcher.match(partial)) and hit[0] == "high"
-                      for matcher in partial_matchers)
+            if changed:
+                cue = any((hit := matcher.match(partial)) and hit[0] == "high"
+                          for matcher in partial_matchers)
             for code, src in watcher.feed_partial(
                     partial, revision=getattr(asr, "revision", None), audio_time=audio_time, cue=cue):
                 if stop is None or not stop.is_set():
                     watcher.on_code(code, src)
-        if show_partial and partial and sys.stdout is not None:
+        if show_partial and changed and partial and sys.stdout is not None:
             line = f"…识别中: {partial}"
-            sys.stdout.write("\r" + line.ljust(78)[:78])
+            if getattr(sys.stdout, "isatty", lambda: False)():
+                sys.stdout.write("\r" + line.ljust(78))
+            else:
+                # The desktop worker reads complete records. A leading CR alone
+                # leaves the last preview pending until the next update.
+                sys.stdout.write(line + "\n")
             sys.stdout.flush()
+        previous_partial = partial
     if stop is None or not stop.is_set():
         for text in asr.flush():
             handle(text)
-    print(f"\n结束, 共处理音频 {time.time() - t0:.1f}s(墙钟)")
+    print(f"\n结束, 共处理音频 {audio_time:.1f}s，耗时 {time.monotonic() - t0:.1f}s")
 
 
-def cmd_run(cfg: dict, stop=None) -> None:
+def cmd_run(cfg: dict, stop=None, *, meter=None) -> None:
     stop = stop if stop is not None else threading.Event()
     if (cfg.get("live_audio") or {}).get("enabled", False):
-        return cmd_run_live(cfg, stop)
+        return cmd_run_live(cfg, stop, meter=meter) if meter else cmd_run_live(cfg, stop)
     if stop.is_set():
         return
-    chunk = float(cfg.get("chunk_seconds", 0.25))
+    chunk = float(cfg.get("chunk_seconds", DEFAULT_CHUNK_SECONDS))
     src = LoopbackSource(cfg.get("device") or None, chunk)
     print(f"[i] 正在监听输出设备: {src.speaker_name} (内录环回)")
     alerter = make_alerter(cfg)
@@ -198,7 +211,20 @@ def cmd_run(cfg: dict, stop=None) -> None:
             return
         print("[i] ASR 就绪, Ctrl+C 停止\n")
         with closing(src.chunks(stop=stop)) as chunks:
-            run_pipeline(chunks, asr, matchers, alerter, watcher, stop=stop)
+            def capture():
+                gaps = 0
+                for samples in chunks:
+                    if src.discontinuities != gaps:
+                        gaps = src.discontinuities
+                        asr.restart()
+                        if watcher is not None:
+                            watcher.discard_partial()
+                        print("[!] 采集音频积压，已跳过旧音频，继续识别当前声音。")
+                    if meter:
+                        meter(samples)
+                    yield samples
+
+            run_pipeline(capture(), asr, matchers, alerter, watcher, stop=stop)
     except KeyboardInterrupt:
         stop.set()
         print("\n已停止")
@@ -207,7 +233,7 @@ def cmd_run(cfg: dict, stop=None) -> None:
             auto.close()
 
 
-def cmd_run_live(cfg: dict, stop=None) -> None:
+def cmd_run_live(cfg: dict, stop=None, *, meter=None) -> None:
     """Read a single live stream without a playing browser or loopback capture."""
     from hdusign.live import LiveClient, LiveEnded, LiveError, LiveNotStarted, parse_live_page
     from hdusign.lessons import DeadlineStop, LessonPlan, EARLY_START, LATE_END
@@ -311,7 +337,7 @@ def cmd_run_live(cfg: dict, stop=None) -> None:
                             continue
                     source = FFmpegAudioSource(
                         stream.url, headers=stream.headers,
-                        chunk_seconds=float(cfg.get("chunk_seconds", 0.25)), executable=executable)
+                        chunk_seconds=float(cfg.get("chunk_seconds", DEFAULT_CHUNK_SECONDS)), executable=executable)
                     diagnostics.begin_stream(client.course_id)
 
                     def live_chunks():
@@ -340,6 +366,8 @@ def cmd_run_live(cfg: dict, stop=None) -> None:
                                     auth_failures = 0
                                     print("[i] ASR 就绪 · 正在接收直播音频")
                                     first = False
+                                if meter:
+                                    meter(chunk)
                                 diagnostics.audio(chunk, source)
                                 received_seconds += len(chunk) / SAMPLE_RATE
                                 # One or two successful chunks must not renew
@@ -444,7 +472,7 @@ def cmd_run_live(cfg: dict, stop=None) -> None:
 def cmd_test(cfg: dict, wav: str, realtime: bool) -> None:
     stop = threading.Event()
     clock = AudioClock()
-    src = WavFileSource(wav, float(cfg.get("chunk_seconds", 0.25)), realtime)
+    src = WavFileSource(wav, float(cfg.get("chunk_seconds", DEFAULT_CHUNK_SECONDS)), realtime)
     alerter = make_alerter(cfg, dedup_override=0, clock=clock)
     auto = make_auto_signer(cfg, alerter, stop)
     completed = False

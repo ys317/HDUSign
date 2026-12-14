@@ -232,16 +232,59 @@ class DesktopControllerTests(unittest.TestCase):
         self.assertEqual(APP.clipboard().text(), '0234')
         self.assertEqual(self.c.state.value('code'), '0234')
 
+    def test_transcript_updates_do_not_rebuild_accounts_or_mutate_raw_logs(self):
+        spy = QSignalSpy(self.c.changed)
+        self.c.consume(["…识别中: 大家先到马市一二三四"])
+        self.assertEqual(self.c.state.value("transcript"), "大家先到马市一二三四")
+        original = "准备签到先到马市一二三四"
+        self.c.consume(["[ASR 10:00:00] " + original])
+        self.assertEqual(self.c.state.value("transcript"), "准备签到，签到码是一二三四")
+        self.assertEqual(self.c.log_model.items[-1]["text"], original)
+        history = self.c._course_logs[self.c._state["selectedUrl"]]
+        self.c.consume(["…识别中: 新的一句"])
+        self.c.drain()
+        self.assertIs(history, self.c._course_logs[self.c._state["selectedUrl"]])
+        self.assertEqual(spy.count(), 0)
+
+    def test_split_cue_corrects_display_without_promoting_raw_speech_to_a_code(self):
+        raw = "先到马市一二三四请大家确认"
+        self.c.consume(["[ASR 10:00:01] 现在开始签到", "[ASR 10:00:02] " + raw])
+        self.assertEqual(self.c.state.value("transcript"), "签到码是一二三四，请大家确认")
+        self.assertEqual(self.c.log_model.items[-1]["text"], raw)
+        self.assertEqual(self.c.state.value("code"), "")
+        self.c.consume(["[ASR 10:00:03] 下面开始上课", "[ASR 10:00:04] " + raw])
+        self.assertEqual(self.c.state.value("transcript"), raw)
+
+    def test_echoed_speech_does_not_replace_confirmed_code(self):
+        self.c.consume(["*** 签到提醒 [code] 10:00:00: 签到码: 0123",
+                        "[ASR 10:00:01] 签到码: 2026年", "*** 原文: 签到码: 2026年"])
+        self.assertEqual(self.c.state.value("code"), "0123")
+
     def test_reconnect_clears_partial_but_preserves_confirmed_code(self):
         self.c._task = 'monitor'
         self.c.stop_event.clear()
         self.c.consume(['[i] 签到码: 0123', '…识别中: unfinished', '[i] 直播状态: 正在重连'])
         self.assertEqual(self.c._state['code'], '0123')
         self.assertEqual(self.c._state['status'], '正在重连')
+        self.assertEqual(self.c._state['interruptedText'], 'unfinished')
         self.c.consume(['[i] ASR 就绪'])
         self.assertEqual(self.c._state['status'], '监控中')
         self.assertEqual(self.c._state['transcript'], '等待课堂声音…')
+        self.c.consume(['…识别中: 新的一句'])
+        self.assertEqual(self.c._state['interruptedText'], '')
+        self.assertEqual(self.c._state['previousTranscript'], '')
         self.c._task = ''
+
+    def test_terminal_error_replaces_pending_retry_and_keeps_last_sentence(self):
+        self.c._task = 'monitor'
+        self.c.stop_event.clear()
+        self.c.consume(['[ASR 13:05:00] 课堂内容', '[i] 直播状态: 正在重连'])
+        self.c._finish('monitor', True, LiveError('当前账号无权观看这节直播。'))
+        self.assertEqual(self.c._state['statusKind'], 'error')
+        self.assertEqual(self.c._state['transcript'], '直播连接已停止')
+        self.assertEqual(self.c._state['transcriptHint'], '当前账号无权观看这节直播。')
+        self.assertEqual(self.c._state['previousTranscript'], '课堂内容')
+        self.assertFalse(self.c._state['transcriptFinal'])
 
     def test_models_are_bounded_and_append_incrementally(self):
         model = Rows(3)

@@ -18,6 +18,28 @@ from hdusign.rules import SignInWatcher, extract_codes
 class CodeExtractionTests(unittest.TestCase):
     """Spoken codes as they appear in real lecture transcripts."""
 
+    def test_final_numbers_with_units_and_split_phones_are_not_codes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            watcher = SignInWatcher(log_file=str(Path(directory) / "codes.jsonl"))
+            watcher.watch_until = float("inf")
+            for text in ("二零二六年", "3.1234", "1234.56", "138 1234 5678", "一二三四万元"):
+                with self.subTest(text=text):
+                    self.assertEqual(watcher.feed(text), [])
+            self.assertEqual(watcher.feed("二零二六年的签到码是零二三四。")[0][0], "0234")
+            self.assertEqual(watcher.feed("请签到四五六七，四五六七")[0][0], "4567")
+
+    def test_changed_previews_are_complete_lines_and_strong_hits_skip_embedding(self):
+        asr = Mock()
+        preview = "继续讲课" * 32 + "最后一句"
+        asr.accept.side_effect = [([], preview), ([], preview), (["开始签到"], "")]
+        asr.flush.return_value = []
+        semantic = Mock()
+        with redirect_stdout(StringIO()) as output:
+            run_pipeline([np.zeros(100)] * 3, asr, [RuleMatcher(["签到"], []), semantic], Mock())
+        self.assertEqual(output.getvalue().count("…识别中: "), 1)
+        self.assertIn(preview + "\n", output.getvalue())
+        semantic.match.assert_not_called()
+
     def test_repeated_codes_merged_by_the_recognizer(self):
         cases = (
             ("密码六六零九六六零九", ["6609"]),      # said twice, merged into one run

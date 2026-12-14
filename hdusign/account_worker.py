@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict
+from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
@@ -14,6 +15,7 @@ import time
 
 from hdusign.accounts import SESSION_ENV, session_credentials, write_json
 from hdusign.processes import hidden_subprocess_options
+from hdusign.meter import display_buffer
 from hdusign.runtime import application_root
 
 
@@ -116,7 +118,13 @@ def worker_main(argv):
                 raise LiveLoginRequired("登录状态与当前账号不一致，请重新登录当前账号。")
         if action == "login":
             value = services.login(request["url"], stop, load_credentials(root), request["manual"])
-        elif action in ("monitor", "courses", "webhook", "signin", "locate"):
+        elif action == "monitor":
+            with display_buffer(directory) as buffer:
+                def publish(levels):
+                    buffer[:] = levels
+
+                value = services.monitor(cfg, stop, publish=publish if buffer is not None else None)
+        elif action in ("courses", "webhook", "signin", "locate"):
             value = getattr(services, action)(cfg, stop)
             if action == "courses":
                 value = [asdict(item) for item in value]
@@ -250,7 +258,9 @@ class ProcessServices:
                 request.pop("run_log_dir", None)
                 write_json(directory / "request.json", request)
                 output_file, reader_file = _open_log_pair(directory / "stdout.log")
-            with output_file as output, reader_file as reader:
+            preview = display_buffer(directory, create=True) if action == "monitor" else nullcontext()
+            self.levels = b""
+            with output_file as output, reader_file as reader, preview as buffer:
                 popen_kwargs = hidden_subprocess_options()
                 if sys.platform != "win32":
                     popen_kwargs["start_new_session"] = True
@@ -262,6 +272,8 @@ class ProcessServices:
                     stopping_at = None
                     pending = ""
                     while True:
+                        if buffer is not None:
+                            self.levels = buffer[:]
                         pending += reader.read().replace("\r", "\n")
                         while "\n" in pending:
                             line, pending = pending.split("\n", 1)

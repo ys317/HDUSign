@@ -98,6 +98,26 @@ _DIGIT_CHARS = "0-9" + "".join(CN_DIGITS)
 _DIGIT_RUN = re.compile(f"[{_DIGIT_CHARS}]+")
 _CODE = re.compile(f"(?<![{_DIGIT_CHARS}])[0-9]{{4}}(?![{_DIGIT_CHARS}])")
 _NUMERIC_PREFIX = re.compile(f"[{_DIGIT_CHARS}][\\s.,，。．·、]*$")
+_NUMERIC_SUFFIX = re.compile(rf"(?:[\s.,，。．·、]*[{_DIGIT_CHARS}]|\s*(?:[年月日时分秒元万亿兆]|点[{_DIGIT_CHARS}]))")
+_FINAL_CODE = re.compile(rf"(?<![{_DIGIT_CHARS}])([0-9]{{4}})(?:[\s，。、]+\1)*(?![{_DIGIT_CHARS}])")
+_MISHEARD_CODE_CUE = re.compile(
+    rf"((?:签到|签个到|点名|打卡).{{0,12}}?)(?:先到|签到)[马码](?:市|是)(?=[{_DIGIT_CHARS}]{{4}}(?![{_DIGIT_CHARS}]))")
+
+
+def display_transcript(text: str, previous: str = "") -> str:
+    """Correct homophones only for display, never as evidence for a rule."""
+    if "到" not in text:
+        return text
+    # A natural pause can place the cue and spoken digits in adjacent sentences.
+    if previous.rstrip("，。！？、 ").endswith(("签到", "签个到", "打卡", "点名")):
+        text = re.sub(rf"^(?:先到|签到)[马码](?:市|是)(?=[{_DIGIT_CHARS}]{{4}}(?![{_DIGIT_CHARS}]))",
+                      "签到码是", text)
+    text = _MISHEARD_CODE_CUE.sub(r"\1签到码是", text)
+    text = text.replace("签到签到码是", "签到，签到码是")
+    if "签到码是" in text:
+        text = re.sub(rf"(签到码是[{_DIGIT_CHARS}]{{4}})(?=请|大家|同学们)", r"\1，", text)
+        text = text.replace("每签到的同学", "没签到的同学")
+    return text
 
 
 def _repeated_code(run: str) -> Optional[str]:
@@ -257,7 +277,12 @@ class SignInWatcher:
         if not self.active and not self.standalone_code:
             return []
 
-        norm, codes = extract_codes(text)
+        norm = _DIGIT_RUN.sub(lambda m: _convert_run(m.group()), text)
+        # Apply numeric boundaries to finals too. An endpoint should not turn
+        # the year in "2026年" or the fraction in "3.1234" into a code.
+        codes = [m.group(1) for m in _FINAL_CODE.finditer(norm)
+                 if not _NUMERIC_PREFIX.search(norm[:m.start()])
+                 and not _NUMERIC_SUFFIX.match(norm, m.end())]
         if not self.active:
             # 窗口未开时只认" essentially 就是一个码"的短句, 避免长句里的年份等误报
             residue = norm.replace(str(codes[0]), "", 1) if codes else norm

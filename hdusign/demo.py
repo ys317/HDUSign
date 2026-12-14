@@ -11,6 +11,21 @@ from hdusign.live import LiveCourse, live_course_url
 from hdusign.runtime import resource_root
 
 
+def prepare_demo_fonts(app):
+    """Only the offscreen Windows plugin needs explicit font discovery."""
+    import os
+    import sys
+    from pathlib import Path
+    from PySide6.QtGui import QFontDatabase
+
+    if sys.platform == "win32" and app.platformName() == "offscreen":
+        for face in ("msyh.ttc", "msyhbd.ttc", "consola.ttf", "consolab.ttf",
+                     "segoeuil.ttf", "segoeui.ttf", "seguisb.ttf", "NotoSerifSC-VF.ttf",
+                     "Noto Sans SC (TrueType).otf", "Noto Sans SC Medium (TrueType).otf",
+                     "Noto Sans SC Bold (TrueType).otf"):
+            QFontDatabase.addApplicationFont(str(Path(os.environ["WINDIR"]) / "Fonts" / face))
+
+
 def demo_courses():
     now = time.time()
     return [

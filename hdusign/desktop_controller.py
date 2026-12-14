@@ -29,17 +29,22 @@ from hdusign import __version__
 from hdusign.accounts import AccountStore, load_credentials, protect, session_credentials
 from hdusign.live import LiveCourse, LiveError, live_course_url, parse_live_origin, parse_live_page
 from hdusign.location import DEFAULT_LAT, DEFAULT_LNG, Location
+from hdusign.rules import display_transcript
 from hdusign.runtime import application_root, resource_root
 
 ZONE = dt.timezone(dt.timedelta(hours=8))
 from hdusign.lessons import EARLY_START, LATE_END
 
 START_DELAY = -EARLY_START
+_LOCAL_UPDATES = frozenset(("elapsed", "transcript", "previousTranscript", "interruptedText",
+                            "transcriptHint", "transcriptFinal", "copied"))
+_CODE_LINE = re.compile(r"签到码[:：]\s*([0-9]{4})(?!\d)")
+_LOG_PREFIX = re.compile(r"^\[(?:ASR [^\]]+|i|OK)\]\s*")
 
 COURSE_VIEW = dict(status="未开始", statusKind="idle", elapsed="00:00:00",
                    timerLabel="已运行时长", transcript="等待开始",
                    transcriptHint="选择课程后开始监控。", transcriptFinal=False,
-                   code="", copied=False)
+                   previousTranscript="", interruptedText="", code="", copied=False)
 
 
 class Rows(QAbstractListModel):
@@ -96,9 +101,16 @@ class Rows(QAbstractListModel):
 
 class Services:
     """Existing application services, imported only when explicitly invoked."""
-    def monitor(self, cfg, stop):
+    levels = b""
+
+    def set_levels(self, levels):
+        self.levels = levels
+
+    def monitor(self, cfg, stop, *, publish=None):
+        from hdusign.meter import Envelope
         from hdusign.monitor import cmd_run
-        return cmd_run(cfg, stop)
+        self.levels = b""
+        return cmd_run(cfg, stop, meter=Envelope(publish or self.set_levels))
 
     def courses(self, cfg, stop):
         from hdusign.live import list_live_courses
@@ -169,12 +181,12 @@ class Controller(QObject):
         self.services = services or Services()
         self.config_path = self.root / "config.yaml"
         self.secrets_path = self.root / "secrets_local.json"
-        self._state = dict(version=f"HDUSign v{__version__}", dark=True, status="未开始",
+        self._state = dict(version=f"HDUSign v{__version__}", dark=False, status="未开始",
                            statusKind="idle", elapsed="00:00:00", timerLabel="已运行时长",
                            transcript="等待开始", transcriptHint="选择课程后开始监控。",
-                           transcriptFinal=False, code="", feedback="", errorField="",
+                           transcriptFinal=False, previousTranscript="", interruptedText="", code="", feedback="", errorField="",
                            feedbackError=False, courseHint="登录后读取今明直播课。",
-                           selectedUrl="", courseTitle="", courseSubtitle="",
+                           selectedUrl="", courseTitle="", courseSubtitle="", courseStart=0.0, courseEnd=0.0,
                            courseLoadState="unloaded", courseError="",
                            actionText="开始监控", actionIcon="play",
                            destructive=False, busy=False, monitoring=False, stopping=False,
@@ -208,7 +220,7 @@ class Controller(QObject):
                 error = "诊断默认设置保存失败，已保留原设置；请检查配置目录写入权限。"
             else:
                 self.cfg = upgraded
-        self._state["dark"] = self.cfg.get("ui", {}).get("appearance", "dark") != "light"
+        self._state["dark"] = self.cfg.get("ui", {}).get("appearance", "light") == "dark"
         self._form = dict(
             url=str(self.cfg.get("live_url", "")),
             username=str(self.secrets.get("skl_username", "")),
@@ -240,6 +252,7 @@ class Controller(QObject):
         self.log_model = Rows(1500, self)
         self.activity_model = Rows(20, self)
         self._courses = []
+        self._last_course_tick = time.time()
         self._schedules = []
         self._monitor_url = None
         self._monitor_course = None
@@ -273,6 +286,12 @@ class Controller(QObject):
         self._startup_timer.timeout.connect(self.load_saved_courses)
         if auto_load:
             self._startup_timer.start(350)
+
+    @Slot(result=str)
+    def audioLevels(self):
+        if not self._state["monitoring"]:
+            return ""
+        return getattr(self.services, "levels", b"").hex()
 
     @Property(QObject, constant=True)
     def state(self):
@@ -323,7 +342,7 @@ class Controller(QObject):
         self._course_views.setdefault(url, dict(COURSE_VIEW)).update(values)
         if url == self._state["selectedUrl"]:
             self._publish(**values)
-        else:
+        elif not _LOCAL_UPDATES.issuperset(values):
             self.changed.emit()
 
     def _show_course(self):
@@ -349,7 +368,10 @@ class Controller(QObject):
             self._state.update(changed)
             for key, value in changed.items():
                 self._view_state.insert(key, value)
-            self.changed.emit()
+            # QML already observes these keys individually. Rebuilding account
+            # and reservation lists for each spoken syllable also causes disk I/O.
+            if not _LOCAL_UPDATES.issuperset(changed):
+                self.changed.emit()
 
     def _sync_form(self):
         for key, value in self._form.items():
@@ -514,10 +536,11 @@ class Controller(QObject):
     def _course_details(self, url):
         course = self._find_course(url)
         if course is None:
-            return dict(courseTitle="", courseSubtitle="")
+            return dict(courseTitle="", courseSubtitle="", courseStart=0.0, courseEnd=0.0)
         row = self._course_row(course)
-        return dict(courseTitle=course.title, courseSubtitle=" · ".join(
-            filter(None, (row["fullTime"], course.teacher, row["detail"]))))
+        subtitle = " · ".join(filter(None, (row["fullTime"], course.teacher, row["detail"])))
+        return dict(courseTitle=course.title, courseStart=float(course.start), courseEnd=float(course.end),
+                    courseSubtitle=subtitle)
 
     def set_courses(self, courses):
         self._courses = list(courses or [])[:self.course_model.limit]
@@ -837,6 +860,11 @@ class Controller(QObject):
             self._copy_timer.start(1800)
 
     @Slot()
+    def copyTranscript(self):
+        if self._state["transcriptFinal"] or not self._state["transcriptHint"]:
+            QGuiApplication.clipboard().setText(self._state["transcript"])
+
+    @Slot()
     def clearActivity(self):
         url = self._state["selectedUrl"]
         self._course_logs.pop(url, None)
@@ -858,8 +886,9 @@ class Controller(QObject):
             self._started = time.monotonic()
             self._has_transcript = False
             publish(code="", elapsed="00:00:00", timerLabel="已运行时长", copied=False,
-                          transcript="正在准备语音识别…", transcriptHint="初始化本地模型，请稍候。",
-                          transcriptFinal=False)
+                    previousTranscript="", interruptedText="",
+                    transcript="正在准备语音识别…", transcriptHint="初始化本地模型，请稍候。",
+                    transcriptFinal=False)
         self._action()
 
         def work():
@@ -901,7 +930,16 @@ class Controller(QObject):
             self.closeReady.emit()
             return
         if kind == "monitor":
-            self._task_publish(transcriptHint="请查看活动记录后重试。" if failed else "监控已停止，可选择课程开始下一次监控。")
+            if failed:
+                hint = str(result) if isinstance(result, LiveError) else "请查看活动记录后重试。"
+                url = self._monitor_url if self._monitor_url is not None else self._state["selectedUrl"]
+                view = self._course_views.get(url, COURSE_VIEW)
+                if view["transcriptHint"] and not view["transcriptFinal"]:
+                    self._task_publish(transcript="直播连接已停止", transcriptHint=hint)
+                else:
+                    self._task_publish(transcriptHint=hint)
+            else:
+                self._task_publish(transcriptHint="监控已停止，可选择课程开始下一次监控。")
             self._monitor_url, self._monitor_course = None, None
             self._publish(runningTitle="", runningUrl="")
             self._refresh_reservations()
@@ -971,11 +1009,19 @@ class Controller(QObject):
     @Slot()
     def tick(self):
         self._update_elapsed()
-        self._refresh_reservations()
+        now = time.time()
+        last, self._last_course_tick = self._last_course_tick, now
+        # Course labels only change at midnight and lesson boundaries. Keep
+        # countdowns and scheduling at one-second precision independently.
+        if (now < last or dt.datetime.fromtimestamp(last, ZONE).date() != dt.datetime.fromtimestamp(now, ZONE).date()
+                or any(last < c.start <= now or last < c.end <= now
+                       for c in (*self._courses, *self._schedules))):
+            self._refresh_reservations()
+        else:
+            self._action()
         if not self._scheduled or self._state["closing"]:
             return
         self._update_countdown()
-        now = time.time()
         remaining = [c for c in self._schedules if now < c.end + LATE_END]
         if len(remaining) != len(self._schedules):
             if self._persist_schedule(remaining):
@@ -999,8 +1045,11 @@ class Controller(QObject):
                 break
             if time.perf_counter() >= deadline:
                 break
-        self.consume(lines)
-        self._drain_timer.setInterval(16 if not self.log_queue.empty() else 33 if self._task else 100)
+        if lines:
+            self.consume(lines)
+        interval = 16 if not self.log_queue.empty() else 33 if self._task else 100
+        if self._drain_timer.interval() != interval:
+            self._drain_timer.setInterval(interval)
         if self._completion is None:
             try:
                 self._completion = self.result_queue.get_nowait()
@@ -1012,27 +1061,54 @@ class Controller(QObject):
 
     def consume(self, lines):
         logs, activity, updates = [], [], {}
+        stamp = time.strftime("%H:%M:%S")
+        url = self._monitor_url if self._monitor_url is not None else self._state["selectedUrl"]
+        view = self._course_views.get(url, COURSE_VIEW)
         for raw in lines:
             line = raw.strip()
             if not line:
                 continue
-            if line.startswith("…识别中:"):
+            asr = line.startswith("[ASR ")
+            partial = line.startswith("…识别中:")
+            if asr or partial:
+                updates["interruptedText"] = ""
+            if (partial or asr) and updates.get("transcriptFinal", view["transcriptFinal"]):
+                # Several utterances can arrive in one UI tick. Only advance
+                # the context when moving past a confirmed sentence.
+                updates["previousTranscript"] = display_transcript(
+                    updates.get("transcript", view["transcript"]),
+                    updates.get("previousTranscript", view["previousTranscript"]))
+            if partial:
                 self._has_transcript = True
                 updates.update(transcript=line.partition(":")[2].strip(), transcriptFinal=False, transcriptHint="")
                 continue
-            asr = line.startswith("[ASR ")
             if asr:
                 self._has_transcript = True
                 updates.update(transcript=line.partition("]")[2].strip(), transcriptFinal=True, transcriptHint="")
-            code = re.search(r"签到码[:：]\s*([0-9]{4})(?!\d)", line)
+            # Raw speech can also be echoed in the alert context. Only the
+            # confirmed code event (or its legacy info line) owns the card.
+            code = (_CODE_LINE.search(line) if "签到码" in line
+                    and line.startswith(("*** 签到提醒 [code]", "[i]")) else None)
             if code:
                 updates.update(code=code.group(1), copied=False)
+            if (line.startswith("[i] 正在准备直播音频识别") and self._task == "monitor"
+                    and not self.stop_event.is_set() and not self._has_transcript):
+                updates.update(status="加载模型", statusKind="waiting", transcript="正在加载本地语音模型…",
+                               transcriptHint="已连接课程，模型就绪后开始转写。", transcriptFinal=False)
             if "ASR 就绪" in line and self._task == "monitor" and not self.stop_event.is_set():
                 updates.update(status="监控中", statusKind="active")
                 if not self._has_transcript:
                     updates.update(transcript="等待课堂声音…", transcriptHint="正在接收课堂音频。", transcriptFinal=False)
             if line.startswith("[i] 直播状态:") and self._task == "monitor" and not self.stop_event.is_set():
                 reconnecting = "正在重连" in line
+                if not updates.get("transcriptHint", view["transcriptHint"]):
+                    # Retain text for reading only. Never feed an interrupted
+                    # hypothesis to the code watcher or a later audio stream.
+                    last = display_transcript(updates.get("transcript", view["transcript"]))
+                    if updates.get("transcriptFinal", view["transcriptFinal"]):
+                        updates.update(previousTranscript=last, interruptedText="")
+                    else:
+                        updates["interruptedText"] = last
                 self._has_transcript = False
                 updates.update(status="正在重连" if reconnecting else "正在连接", statusKind="waiting",
                                transcript="直播暂时中断，正在重新连接…" if reconnecting else "正在连接直播…",
@@ -1045,19 +1121,26 @@ class Controller(QObject):
             kind = ("error" if line.startswith("[错误]") or "Traceback" in line else
                     "warning" if line.startswith(("[!]", "[warn]")) else
                     "success" if line.startswith("[OK]") or "签到提醒" in line else "asr" if asr else "info")
-            text = re.sub(r"^\[(?:ASR [^\]]+|i|OK)\]\s*", "", line)
-            entry = dict(time=time.strftime("%H:%M:%S"), text=text, kind=kind)
+            text = _LOG_PREFIX.sub("", line)
+            entry = dict(time=stamp, text=text, kind=kind)
             logs.append(entry)
             if not asr and (code or any(word in line for word in ("签到提醒", "签到成功", "签到失败"))):
                 activity.append(entry)
-        url = self._monitor_url if self._monitor_url is not None else self._state["selectedUrl"]
         for storage, entries, limit in ((self._course_logs, logs, self.log_model.limit),
                                         (self._course_activity, activity, self.activity_model.limit)):
-            storage[url] = [*storage.get(url, ()), *entries][-limit:]
+            if entries:
+                history = storage.setdefault(url, [])
+                history.extend(entries)
+                if len(history) > limit:
+                    del history[:-limit]
         if url == self._state["selectedUrl"]:
             self.log_model.append(logs)
             self.activity_model.append(activity)
-        self._task_publish(**updates)
+        if "transcript" in updates:
+            updates["transcript"] = display_transcript(
+                updates["transcript"], updates.get("previousTranscript", view["previousTranscript"]))
+        if updates:
+            self._task_publish(**updates)
 
     @Slot(result=bool)
     def requestClose(self):

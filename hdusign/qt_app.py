@@ -6,13 +6,75 @@ from pathlib import Path
 from urllib.parse import unquote
 
 from PySide6.QtCore import QPointF, QRectF, QSize, QUrl, Qt, qInstallMessageHandler
-from PySide6.QtGui import QColor, QFont, QFontDatabase, QGuiApplication, QIcon, QImage, QPainter, QPainterPath, QPen, QPolygonF
+from PySide6.QtGui import (QColor, QFont, QFontDatabase, QGuiApplication, QIcon,
+                           QImage, QLinearGradient, QPainter, QPainterPath, QPen,
+                           QPolygonF, QRadialGradient)
 from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtQuick import QQuickImageProvider, QQuickWindow
 from PySide6.QtQuickControls2 import QQuickStyle
 
 from hdusign.desktop_controller import Controller
 from hdusign.runtime import resource_root
+
+
+def _draw_listener(painter):
+    """Draw the shared avatar on a 100-unit grid, independent of account data."""
+    painter.save()
+    painter.scale(.24, .24)
+    painter.translate(50, 50)
+    painter.rotate(-6)
+    painter.translate(-50, -50)
+    painter.setPen(Qt.PenStyle.NoPen)
+
+    def shade(gradient, stops):
+        for position, color in stops:
+            gradient.setColorAt(position, QColor(color))
+        return gradient
+
+    def oval(x, y, rx, ry, brush):
+        painter.setBrush(QColor(brush) if isinstance(brush, str) else brush)
+        painter.drawEllipse(QPointF(x, y), rx, ry)
+
+    oval(50, 85, 37, 12, shade(QRadialGradient(50, 85, 36), [
+        (0, "#5330343a"), (1, "#0030343a")]))
+    band = QPainterPath(QPointF(12, 58))
+    band.cubicTo(9, -4, 91, -4, 88, 58)
+    metal = shade(QLinearGradient(14, 0, 85, 0), [
+        (0, "#20222a"), (.24, "#424550"), (.55, "#181a21"), (1, "#30343c")])
+    painter.strokePath(band, QPen(metal, 8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+    painter.translate(0, -2)
+    painter.strokePath(band, QPen(QColor("#70828a93"), 1.4))
+    painter.translate(0, 2)
+
+    face = QPainterPath(QPointF(15, 58))
+    face.cubicTo(16, 33, 30, 19, 51, 19)
+    face.cubicTo(75, 19, 86, 37, 86, 59)
+    face.cubicTo(86, 80, 72, 89, 51, 89)
+    face.cubicTo(29, 89, 14, 78, 15, 58)
+    painter.fillPath(face, shade(QRadialGradient(44, 38, 55), [
+        (0, "#ffffff"), (.58, "#fffdf8"), (.82, "#f6eadf"), (1, "#c8af9f")]))
+    for x in (33, 75):
+        oval(x, 65, 9, 5, shade(QRadialGradient(x, 65, 8), [
+            (0, "#c9fc9f84"), (1, "#00ffaf94")]))
+    for x in (41, 67):
+        oval(x, 54, 4.1, 7.1, "#202027")
+        oval(x - .9, 51.1, 1.1, 1.5, "#99ffffff")
+    smile = QPainterPath(QPointF(49, 64))
+    smile.cubicTo(51, 68, 57, 68, 59, 64)
+    painter.strokePath(smile, QPen(QColor("#413333"), 2.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+
+    for side in (-1, 1):
+        painter.save()
+        painter.translate(50 + side * 37, 59)
+        painter.rotate(-side * 8)
+        painter.setBrush(shade(QLinearGradient(0, -17, 0, 17), [
+            (0, "#535661"), (.35, "#30313a"), (1, "#12141a")]))
+        painter.drawRoundedRect(QRectF(-8, -17, 16, 34), 7, 7)
+        oval(side * 6, 0, 5, 12, "#161922")
+        oval(side * 7, -.6, 4.5, 10.5, shade(QLinearGradient(0, -11, 0, 11), [
+            (0, "#a9b1bd"), (.38, "#616571"), (1, "#30323c")]))
+        painter.restore()
+    painter.restore()
 
 
 class Icons(QQuickImageProvider):
@@ -41,13 +103,40 @@ class Icons(QQuickImageProvider):
         def circle(x, y, radius):
             painter.drawEllipse(QPointF(x, y), radius, radius)
 
-        if name == "radar":
+        if name == "listener":
+            _draw_listener(painter)
+        elif name == "book":
+            line([(12, 6), (8, 4), (2, 4), (2, 18), (8, 18), (12, 20),
+                  (16, 18), (22, 18), (22, 4), (16, 4), (12, 6), (12, 20)])
+        elif name == "calendar":
+            painter.drawRoundedRect(QRectF(3, 5, 18, 16), 3, 3)
+            line([(3, 10), (21, 10)])
+            for x in (8, 16):
+                line([(x, 3), (x, 7)])
+        elif name == "headset":
+            painter.drawArc(QRectF(3, 4, 18, 18), 0, 180 * 16)
+            for x in (3, 16):
+                painter.drawRoundedRect(QRectF(x, 12, 5, 8), 2, 2)
+        elif name == "panel":
+            painter.drawRoundedRect(QRectF(2, 4, 20, 16), 3, 3)
+            line([(9, 4), (9, 20)])
+        elif name == "person":
+            circle(12, 8, 4)
+            painter.drawArc(QRectF(4, 15, 16, 12), 0, 180 * 16)
+        elif name == "plus":
+            line([(5, 12), (19, 12)])
+            line([(12, 5), (12, 19)])
+        elif name == "radar":
             circle(12, 12, 9)
             circle(12, 12, 5)
             line([(12, 12), (19, 5)])
             painter.setBrush(ink)
             circle(12, 12, 1)
             circle(7, 16, .9)
+        elif name == "wave":
+            painter.setPen(QPen(ink, 2.1, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            for x, half in ((3, 2), (7.5, 6), (12, 9), (16.5, 4), (21, 2)):
+                painter.drawLine(QPointF(x, 12 - half), QPointF(x, 12 + half))
         elif name == "clock":
             circle(12, 12, 8)
             line([(12, 7), (12, 12), (16, 14)])
@@ -126,7 +215,8 @@ def _desktop_fonts(app) -> tuple[str, str, str]:
         # Re-registering only msyh.ttc as an application font shadowed the system
         # family and reproduced incorrect CJK glyphs in bold headings on Windows.
         # Do not register or replace the user's system fonts here.
-        return "Microsoft YaHei UI", "Microsoft YaHei UI", "Cascadia Mono"
+        body = "Noto Sans SC" if QFontDatabase.hasFamily("Noto Sans SC") else "Microsoft YaHei UI"
+        return body, body, "Cascadia Mono"
     families = set(QFontDatabase.families())
     body = next((name for name in (
         "Noto Sans CJK SC", "Source Han Sans SC", "WenQuanYi Micro Hei",
@@ -172,6 +262,8 @@ def create_engine(controller, app=None):
         manager.activeChanged.connect(lambda: context.setContextProperty("appController", manager.active))
     context.setContextProperty("bodyFont", body)
     context.setContextProperty("headingFont", heading)
+    context.setContextProperty("timerFont", "Segoe UI" if sys.platform == "win32" else body)
+    context.setContextProperty("readingFont", "Noto Serif SC" if QFontDatabase.hasFamily("Noto Serif SC") else body)
     context.setContextProperty("monoFont", mono)
     # In a frozen package QML remains replaceable data next to the Qt libraries.
     qml = resource_root() / "hdusign" / "qml" / "Main.qml"
@@ -277,7 +369,7 @@ def check_desktop_runtime():
                 if appearance and appearance.active:
                     if window.color().alpha() != 0:
                         raise RuntimeError("Qt Quick 透视外观未生效")
-                elif window.color().name() != ("#191919" if dark else "#ffffff"):
+                elif window.color().name() != ("#1c1c1e" if dark else "#ffffff"):
                     raise RuntimeError("Qt Quick 主题绑定失效")
             controller.confirmRobotChoice(prompt["ticket"], webhook_key(spare))
             assigned = current.cfg.get("reservation_webhooks", {}).get(live_course_url(overlap))

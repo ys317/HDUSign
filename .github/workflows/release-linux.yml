@@ -20,7 +20,7 @@ on:
         description: "Release notes markdown path when creating a new release"
         type: string
         required: false
-        default: "docs/releases/v2.4.1.md"
+        default: "docs/releases/v2.4.2.md"
 
 permissions:
   contents: read
@@ -159,6 +159,19 @@ jobs:
           SUMS="release-assets/dist/releases/$VERSION/SHA256SUMS-linux-x64.txt"
           test -f "$ARCHIVE" && test -f "$SOURCE" && test -f "$SUMS"
           if gh release view "$TAG" >/dev/null 2>&1; then
+            # A desktop release can already contain a verified Linux build.
+            # Never replace any part of that set on an automatic tag build.
+            if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+              assets=$(gh release view "$TAG" --json assets --jq '.assets[].name')
+              for file in "$ARCHIVE" "$SOURCE" "$SUMS"; do
+                if grep -Fxq "$(basename "$file")" <<< "$assets"; then
+                  echo "Linux assets already present for $TAG, preserving the uploaded build."
+                  exit 0
+                fi
+              done
+              gh release upload "$TAG" "$ARCHIVE" "$SOURCE" "$SUMS"
+              exit 0
+            fi
             gh release upload "$TAG" "$ARCHIVE" "$SOURCE" "$SUMS" --clobber
           else
             test -f "$NOTES_FILE"

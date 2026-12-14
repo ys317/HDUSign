@@ -49,6 +49,7 @@ def check_native_glass(report_path):
             first.set_courses([course])
             assert first._reserve_course(course)
             manager.activate('demo-b')
+            manager.active._publish(dark=True)
             assert [r['username'] for r in manager.accountRows] == ['demo-a', 'demo-b']
             engine, window = create_engine(manager, app)
             window.setGeometry(60, 60, 1180, 760)
@@ -96,7 +97,8 @@ def check_native_glass(report_path):
             manager.active._publish(dark=True)
             appearance.setValue('enabled', False)
             opaque = capture('opaque')
-            assert opaque == [25, 25, 25]
+            assert window.color().alpha() == 255
+            assert opaque == list(window.color().getRgb()[:3])
             appearance.setValue('enabled', True)
             assert appearance.save()
             restored = Appearance(root)

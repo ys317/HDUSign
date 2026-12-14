@@ -302,6 +302,8 @@ class CaptureTests(unittest.TestCase):
         chunks = source.chunks()
         next(chunks)
         self.assertTrue(recorder.filled.wait(2))
+        next(chunks)
+        self.assertGreater(source.discontinuities, 0)
         chunks.close()
         self.assert_released(recorder)
 
